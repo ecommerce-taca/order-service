@@ -20,3 +20,9 @@ Flyway applies V001 and V002 on startup to the existing `orderdb` created by Com
 ## Phase 2 internal create and recovery
 
 `POST /internal/orders` and `GET /internal/orders?checkout_group_id=` require `X-Internal-Service-Token`. POST also requires `Idempotency-Key` equal to the UUIDv7 checkout group ID. The create transaction saves the group orders, items, vouchers, pending invoices, initial history, outbox intents, COD commit intents, and an idempotency response snapshot. A replay of the same JSON with the same key returns the saved response; changed input conflicts. The GET endpoint helps Checkout discover whether a group was saved after a timeout. VNPAY returns `payment_next_action.type=RETRY_LATER` until the Payment integration in Phase 3; COD returns `PENDING_INVENTORY` until Inventory confirms commit. See the local `report/phase-2.md` for details.
+
+## Continuous integration
+
+GitHub Actions runs `mvn --batch-mode --no-transfer-progress verify` on pull requests, pushes to `main` or `develop`, and manual dispatch. The Ubuntu runner has Docker for Testcontainers; tests start their own disposable MySQL or, in later phases, Kafka containers. No local `.env`, shared Compose stack, or repository secrets are required for the test job.
+
+JUnit tests named `*Test` run with Surefire; integration tests named `*IT` run with Failsafe during `verify`. Keep external dependency tests self-contained with Testcontainers or test doubles, and add new Testcontainers modules to `pom.xml` when needed. Test reports are uploaded if CI fails. Run the same gate locally with `mvn verify` while Docker is available.
