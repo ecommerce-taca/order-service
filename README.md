@@ -13,6 +13,6 @@ Order Service skeleton for the Taca e-commerce platform. Runtime baseline: Java 
 
 Compose provisions a dedicated `orderdb` database and a separate Kafka broker on localhost ports 3306 and 9092, with its own persistent MySQL volume. Its credentials are local development values only. Secrets for CI/production must come from the deployment secret manager. `ORDER_INTERNAL_TOKEN` is distinct from `AUTH_USER_INTERNAL_TOKEN`.
 
-## Phase 0 scope
+## Phase 1 database and domain
 
-This repository currently contains only bootstrap, configuration, and operational health endpoints. Order domain APIs and database schema are implemented in later roadmap phases.
+Flyway applies V001 and V002 on startup to the existing `orderdb` created by Compose. V002 adds the COD `PENDING_INVENTORY` state plus durable Inventory commit and Shipment create intents. COD may become `CONFIRMED` only after the matching Inventory intent is marked `COMMITTED`; a pending COD order cannot be accepted or shipped. The repository saves an order graph, initial history, outbox event and COD intent atomically. Run `mvn verify` with Docker Desktop available for domain and MySQL 8.4 Testcontainers checks. Internal APIs, commit retry/reconciliation, Kafka publishing and Shipment orchestration follow in later phases.
