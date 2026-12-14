@@ -6,7 +6,7 @@ import java.util.LinkedHashMap;
 import java.util.Map;
 import tools.jackson.databind.ObjectMapper;
 
-final class OrderEventPayloads {
+public final class OrderEventPayloads {
     private OrderEventPayloads() { }
 
     static String confirmed(ObjectMapper json, OrderSnapshot order, Instant at) {
@@ -19,7 +19,7 @@ final class OrderEventPayloads {
         return json.writeValueAsString(payload);
     }
 
-    static String cancelled(ObjectMapper json, OrderSnapshot order, String reason, Instant at) {
+    public static String cancelled(ObjectMapper json, OrderSnapshot order, String reason, Instant at) {
         Map<String, Object> payload = base(order);
         payload.put("reason", reason);
         payload.put("cancelled_at", at.toString());

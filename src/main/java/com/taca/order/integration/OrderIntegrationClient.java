@@ -54,6 +54,11 @@ public class OrderIntegrationClient {
                 paymentToken, key, "{}");
     }
 
+    public JsonNode voidCodOrder(UUID paymentId, UUID orderId, String key) {
+        return post(paymentUrl + "/api/v1/payments/" + paymentId + "/cod/orders/" + orderId + "/void",
+                paymentToken, key, "{}");
+    }
+
     public JsonNode commit(UUID reservationId, UUID orderId, String key) {
         return post(inventoryUrl + "/internal/inventory/reservations/" + reservationId + "/commit",
                 inventoryToken, key, json.writeValueAsString(java.util.Map.of(

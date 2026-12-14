@@ -78,14 +78,32 @@ public class OrderCompensation {
     }
 
     @Transactional
+    public void scheduleCodOrderVoid(UUID orderId, UUID paymentId) {
+        jdbc.update("INSERT INTO payment_cod_order_void_intents (order_id,payment_id,idempotency_key,status,created_at,updated_at) "
+                        + "VALUES (?,?,?,'PENDING',NOW(6),NOW(6)) ON DUPLICATE KEY UPDATE order_id=order_id",
+                UuidBinary.encode(orderId), UuidBinary.encode(paymentId), "cod-order-void-" + orderId);
+    }
+
+    @Transactional
     public void scheduleRefund(UUID groupId, UUID ownerOrderId, UUID paymentId, String reason) {
         Long amount = jdbc.queryForObject("SELECT SUM(grand_total) FROM orders WHERE checkout_group_id=?",
                 Long.class, UuidBinary.encode(groupId));
         if (amount == null || amount <= 0) throw new IllegalStateException("Refund amount missing");
+        Long alreadyRequested = jdbc.queryForObject("SELECT COALESCE(SUM(amount),0) FROM payment_refund_intents "
+                + "WHERE payment_id=?", Long.class, UuidBinary.encode(paymentId));
+        if (alreadyRequested != null) amount -= alreadyRequested;
+        if (amount == 0) return;
+        if (amount < 0) throw new IllegalStateException("Refund intents exceed captured amount");
+        var available = jdbc.query("SELECT o.id FROM orders o LEFT JOIN payment_refund_intents r ON r.order_id=o.id "
+                        + "WHERE o.checkout_group_id=? AND r.order_id IS NULL ORDER BY o.id LIMIT 1",
+                (rs, row) -> UuidBinary.decode(rs.getBytes(1)), UuidBinary.encode(groupId));
+        if (available.isEmpty()) throw new IllegalStateException("No owner for remaining refund");
+        ownerOrderId = available.getFirst();
         jdbc.update("INSERT INTO payment_refund_intents "
                         + "(order_id,payment_id,idempotency_key,amount,reason,status,created_at,updated_at) "
                         + "VALUES (?,?,?,?,?,'PENDING',NOW(6),NOW(6)) ON DUPLICATE KEY UPDATE order_id=order_id",
-                UuidBinary.encode(ownerOrderId), UuidBinary.encode(paymentId), "refund-" + paymentId,
+                UuidBinary.encode(ownerOrderId), UuidBinary.encode(paymentId),
+                alreadyRequested == null || alreadyRequested == 0 ? "refund-" + paymentId : "refund-group-" + groupId,
                 amount, reason);
         Long conflict = jdbc.queryForObject("SELECT COUNT(*) FROM payment_refund_intents WHERE order_id=? "
                         + "AND (payment_id<>? OR amount<>?)", Long.class,

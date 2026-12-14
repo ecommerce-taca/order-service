@@ -55,6 +55,7 @@ order:
     inventory-token: ${INVENTORY_INTERNAL_TOKEN:}
     shipment-base-url: ${SHIPMENT_SERVICE_BASE_URL:http://localhost:8083}
     checkout-base-url: ${CHECKOUT_SERVICE_BASE_URL:http://localhost:8084}
+    checkout-token: ${CHECKOUT_INTERNAL_TOKEN:}
   phase3:
     enabled: ${ORDER_PHASE3_ENABLED:false}
     consumer-enabled: ${ORDER_PHASE3_CONSUMER_ENABLED:${ORDER_PHASE3_ENABLED:false}}
