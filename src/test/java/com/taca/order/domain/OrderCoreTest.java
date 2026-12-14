@@ -15,6 +15,10 @@ class OrderCoreTest {
                 5_000, 20_000, 3_000, 15_000, 8_000, 110_000, 0));
         assertThrows(IllegalArgumentException.class, () -> new OrderAmounts(Long.MAX_VALUE, 1,
                 1, 1, 0, 2, 0, Long.MAX_VALUE, 0));
+        assertThrows(IllegalArgumentException.class, () -> new OrderAmounts(100, 0, 0, 10, 11,
+                0, 0, 99, 0));
+        assertThrows(IllegalArgumentException.class, () -> new OrderAmounts(100, 100, 0, 10, 0,
+                100, 0, 10, 0));
     }
 
     @Test void codSkipsPendingPaymentAndTerminalStatesCannotReopen() {
