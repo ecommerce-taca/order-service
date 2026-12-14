@@ -6,6 +6,11 @@ import com.taca.order.domain.*;
 import com.taca.order.internal.InternalOrderController;
 import com.taca.order.internal.InternalOrderService;
 import com.taca.order.internal.OrderRequestException;
+import com.taca.order.integration.PaymentEventConsumer;
+import com.taca.order.integration.InventoryEventConsumer;
+import com.taca.order.integration.OrderIntegrationClient;
+import com.taca.order.integration.OrderCompensation;
+import com.taca.order.integration.Phase3Worker;
 import java.time.Instant;
 import java.util.List;
 import java.util.UUID;
@@ -14,6 +19,7 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.transaction.support.TransactionTemplate;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.dao.DataAccessException;
 import org.springframework.test.context.DynamicPropertyRegistry;
@@ -47,6 +53,237 @@ class OrderRepositoryIntegrationTest {
     @Autowired InternalOrderController internalController;
     @Autowired ObjectMapper json;
     @Autowired MockMvc mockMvc;
+    @Autowired PaymentEventConsumer paymentEvents;
+    @Autowired InventoryEventConsumer inventoryEvents;
+    @Autowired TransactionTemplate transactionTemplate;
+    @Autowired OrderCompensation compensation;
+
+    @Test void failedCommitRetriesSameKeyAndConfirmsAfterDependencyRecovers() {
+        UUID group = UuidV7.generate(), order = UuidV7.generate();
+        internalController.create("test-token", group.toString(), request(group, List.of(child(order, "COD")), "COD"));
+        jdbc.update("UPDATE payment_create_intents SET status='FAILED' WHERE checkout_group_id=?", UuidBinary.encode(group));
+        UUID reservation = jdbc.query("SELECT reservation_id FROM inventory_commit_intents WHERE order_id=?",
+                (rs, n) -> UuidBinary.decode(rs.getBytes(1)), UuidBinary.encode(order)).getFirst();
+        OrderIntegrationClient client = org.mockito.Mockito.mock(OrderIntegrationClient.class);
+        var worker = new Phase3Worker(jdbc, transactionTemplate, repository, client, json, compensation);
+        org.mockito.Mockito.when(client.commit(reservation, order, "commit-" + order))
+                .thenThrow(new IllegalStateException("response lost"))
+                .thenReturn(json.readTree(json.writeValueAsString(Map.of("status", "COMMITTED",
+                        "reservation_id", reservation.toString(), "order_id", order.toString()))));
+
+        worker.process();
+        assertEquals(OrderStatus.PENDING_INVENTORY, repository.findById(order).orElseThrow().status());
+        assertEquals(1, jdbc.queryForObject("SELECT attempt_count FROM inventory_commit_intents WHERE order_id=?",
+                Integer.class, UuidBinary.encode(order)));
+        jdbc.update("UPDATE inventory_commit_intents SET next_attempt_at=DATE_SUB(NOW(6),INTERVAL 1 SECOND) WHERE order_id=?",
+                UuidBinary.encode(order));
+        worker.process();
+        assertEquals(OrderStatus.CONFIRMED, repository.findById(order).orElseThrow().status());
+        org.mockito.Mockito.verify(client, org.mockito.Mockito.times(2))
+                .commit(reservation, order, "commit-" + order);
+    }
+
+    @Test void inventoryExpiryCancelsWholeCodGroupAndSchedulesRelease() {
+        UUID group = UuidV7.generate(), first = UuidV7.generate(), second = UuidV7.generate();
+        internalController.create("test-token", group.toString(),
+                request(group, List.of(child(first, "COD"), child(second, "COD")), "COD"));
+        UUID payment = UUID.randomUUID();
+        jdbc.update("UPDATE payment_create_intents SET status='CREATED',payment_id=? WHERE checkout_group_id=?",
+                UuidBinary.encode(payment), UuidBinary.encode(group));
+        jdbc.update("UPDATE orders SET payment_id=? WHERE checkout_group_id=?",
+                UuidBinary.encode(payment), UuidBinary.encode(group));
+        UUID reservation = jdbc.query("SELECT reservation_id FROM inventory_commit_intents WHERE order_id=?",
+                (rs, n) -> UuidBinary.decode(rs.getBytes(1)), UuidBinary.encode(first)).getFirst();
+        var record = new org.apache.kafka.clients.consumer.ConsumerRecord<String, String>(
+                "inventory.events.v1", 0, 0, reservation.toString(),
+                json.writeValueAsString(Map.of("reservation_id", reservation.toString(), "status", "EXPIRED")));
+        record.headers().add("event_id", UUID.randomUUID().toString().getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        record.headers().add("event_type", "inventory.reservation.expired".getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        inventoryEvents.receive(record);
+        inventoryEvents.receive(record);
+        assertEquals(OrderStatus.CANCELLED, repository.findById(first).orElseThrow().status());
+        assertEquals(OrderStatus.CANCELLED, repository.findById(second).orElseThrow().status());
+        assertEquals(1, count("inventory_release_intents", "order_id", first));
+        assertEquals(1, count("inventory_release_intents", "order_id", second));
+        assertEquals(0, count("payment_refund_intents", "order_id", first));
+        assertEquals(1, count("payment_cod_void_intents", "checkout_group_id", group));
+        OrderIntegrationClient client = org.mockito.Mockito.mock(OrderIntegrationClient.class);
+        org.mockito.Mockito.when(client.voidCod(payment, "cod-void-" + group))
+                .thenReturn(json.readTree(json.writeValueAsString(Map.of("payment_id", payment.toString(),
+                        "status", "FAILED"))));
+        new Phase3Worker(jdbc, transactionTemplate, repository, client, json, compensation).process();
+        assertEquals("VOIDED", jdbc.queryForObject("SELECT status FROM payment_cod_void_intents WHERE checkout_group_id=?",
+                String.class, UuidBinary.encode(group)));
+    }
+
+    @Test void paymentCreatedAfterCodCancellationStillSchedulesVoid() {
+        UUID group = UuidV7.generate(), order = UuidV7.generate(), payment = UUID.randomUUID();
+        internalController.create("test-token", group.toString(),
+                request(group, List.of(child(order, "COD")), "COD"));
+        UUID reservation = jdbc.query("SELECT reservation_id FROM inventory_commit_intents WHERE order_id=?",
+                (rs, n) -> UuidBinary.decode(rs.getBytes(1)), UuidBinary.encode(order)).getFirst();
+        var expired = new org.apache.kafka.clients.consumer.ConsumerRecord<String, String>(
+                "inventory.events.v1", 0, 0, reservation.toString(),
+                json.writeValueAsString(Map.of("reservation_id", reservation.toString(), "status", "EXPIRED")));
+        expired.headers().add("event_id", UUID.randomUUID().toString().getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        expired.headers().add("event_type", "inventory.reservation.expired".getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        inventoryEvents.receive(expired);
+        assertEquals(0, count("payment_cod_void_intents", "checkout_group_id", group));
+
+        var created = new org.apache.kafka.clients.consumer.ConsumerRecord<String, String>(
+                "payment.events.v1", 0, 0, payment.toString(), json.writeValueAsString(Map.of(
+                "paymentId", Map.of("value", payment.toString()),
+                "checkoutGroupId", Map.of("value", group.toString()),
+                "orderIds", List.of(Map.of("value", order.toString())))));
+        created.headers().add("event_id", UUID.randomUUID().toString().getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        created.headers().add("event_type", "payment.created".getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        paymentEvents.receive(created);
+        assertEquals(1, count("payment_cod_void_intents", "checkout_group_id", group));
+        assertEquals(payment, jdbc.query("SELECT payment_id FROM payment_cod_void_intents WHERE checkout_group_id=?",
+                (rs, n) -> UuidBinary.decode(rs.getBytes(1)), UuidBinary.encode(group)).getFirst());
+    }
+
+    @Test void capturedVnpayGroupWithExpiredStockCreatesOneFullRefundIntent() {
+        UUID group = UuidV7.generate(), first = UuidV7.generate(), second = UuidV7.generate();
+        internalController.create("test-token", group.toString(),
+                request(group, List.of(child(first, "VNPAY"), child(second, "VNPAY")), "VNPAY"));
+        UUID payment = UUID.randomUUID();
+        jdbc.update("UPDATE payment_create_intents SET status='CREATED',payment_id=? WHERE checkout_group_id=?",
+                UuidBinary.encode(payment), UuidBinary.encode(group));
+        jdbc.update("UPDATE orders SET payment_id=? WHERE checkout_group_id=?",
+                UuidBinary.encode(payment), UuidBinary.encode(group));
+        var paid = new org.apache.kafka.clients.consumer.ConsumerRecord<String, String>(
+                "payment.events.v1", 0, 0, payment.toString(), json.writeValueAsString(Map.of(
+                "paymentId", Map.of("value", payment.toString()),
+                "capturedAmount", Map.of("amount", 1820, "currency", "VND"),
+                "occurredAt", "2026-12-14T00:00:00Z")));
+        paid.headers().add("event_id", UUID.randomUUID().toString().getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        paid.headers().add("event_type", "payment.succeeded".getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        paymentEvents.receive(paid);
+        UUID reservation = jdbc.query("SELECT reservation_id FROM inventory_commit_intents WHERE order_id=?",
+                (rs, n) -> UuidBinary.decode(rs.getBytes(1)), UuidBinary.encode(first)).getFirst();
+        var expired = new org.apache.kafka.clients.consumer.ConsumerRecord<String, String>(
+                "inventory.events.v1", 0, 0, reservation.toString(),
+                json.writeValueAsString(Map.of("reservation_id", reservation.toString(), "status", "EXPIRED")));
+        expired.headers().add("event_id", UUID.randomUUID().toString().getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        expired.headers().add("event_type", "inventory.reservation.expired".getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        inventoryEvents.receive(expired);
+        assertEquals(OrderStatus.CANCELLED, repository.findById(first).orElseThrow().status());
+        assertEquals(OrderStatus.CANCELLED, repository.findById(second).orElseThrow().status());
+        assertEquals(1820L, jdbc.queryForObject("SELECT amount FROM payment_refund_intents WHERE payment_id=?",
+                Long.class, UuidBinary.encode(payment)));
+        assertEquals(1, jdbc.queryForObject("SELECT COUNT(*) FROM payment_refund_intents WHERE payment_id=?",
+                Integer.class, UuidBinary.encode(payment)));
+    }
+
+    @Test void lateCapturedPaymentAfterExpirySchedulesRefundWithoutReopeningOrder() {
+        UUID group = UuidV7.generate(), order = UuidV7.generate(), payment = UUID.randomUUID();
+        internalController.create("test-token", group.toString(),
+                request(group, List.of(child(order, "VNPAY")), "VNPAY"));
+        jdbc.update("UPDATE payment_create_intents SET status='CREATED',payment_id=? WHERE checkout_group_id=?",
+                UuidBinary.encode(payment), UuidBinary.encode(group));
+        jdbc.update("UPDATE orders SET payment_id=? WHERE id=?", UuidBinary.encode(payment), UuidBinary.encode(order));
+        var expired = new org.apache.kafka.clients.consumer.ConsumerRecord<String, String>(
+                "payment.events.v1", 0, 0, payment.toString(),
+                json.writeValueAsString(Map.of("paymentId", Map.of("value", payment.toString()))));
+        expired.headers().add("event_id", UUID.randomUUID().toString().getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        expired.headers().add("event_type", "payment.expired".getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        paymentEvents.receive(expired);
+        assertEquals(OrderStatus.CANCELLED, repository.findById(order).orElseThrow().status());
+        var paid = new org.apache.kafka.clients.consumer.ConsumerRecord<String, String>(
+                "payment.events.v1", 0, 1, payment.toString(), json.writeValueAsString(Map.of(
+                "paymentId", Map.of("value", payment.toString()),
+                "capturedAmount", Map.of("amount", 910, "currency", "VND"),
+                "occurredAt", "2026-12-14T00:00:00Z")));
+        paid.headers().add("event_id", UUID.randomUUID().toString().getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        paid.headers().add("event_type", "payment.succeeded".getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        paymentEvents.receive(paid);
+        assertEquals(OrderStatus.CANCELLED, repository.findById(order).orElseThrow().status());
+        assertEquals(PaymentStatus.SUCCESS, repository.findById(order).orElseThrow().paymentStatus());
+        assertEquals(910L, jdbc.queryForObject("SELECT amount FROM payment_refund_intents WHERE payment_id=?",
+                Long.class, UuidBinary.encode(payment)));
+    }
+
+    @Test void outOfOrderRefundThenCaptureDoesNotRestorePendingPayment() {
+        UUID group = UuidV7.generate(), order = UuidV7.generate(), payment = UUID.randomUUID();
+        internalController.create("test-token", group.toString(), request(group,
+                List.of(child(order, "VNPAY")), "VNPAY"));
+        jdbc.update("UPDATE payment_create_intents SET status='CREATED',payment_id=? WHERE checkout_group_id=?",
+                UuidBinary.encode(payment), UuidBinary.encode(group));
+        jdbc.update("UPDATE orders SET payment_id=? WHERE id=?", UuidBinary.encode(payment), UuidBinary.encode(order));
+        var refunded = new org.apache.kafka.clients.consumer.ConsumerRecord<String, String>(
+                "payment.events.v1", 0, 0, payment.toString(), json.writeValueAsString(Map.of(
+                "paymentId", Map.of("value", payment.toString()), "newStatus", "REFUNDED")));
+        refunded.headers().add("event_id", UUID.randomUUID().toString().getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        refunded.headers().add("event_type", "payment.refunded".getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        paymentEvents.receive(refunded);
+        var paid = new org.apache.kafka.clients.consumer.ConsumerRecord<String, String>(
+                "payment.events.v1", 0, 1, payment.toString(), json.writeValueAsString(Map.of(
+                "paymentId", Map.of("value", payment.toString()),
+                "capturedAmount", Map.of("amount", 910, "currency", "VND"),
+                "occurredAt", "2026-12-14T00:00:00Z")));
+        paid.headers().add("event_id", UUID.randomUUID().toString().getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        paid.headers().add("event_type", "payment.succeeded".getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        paymentEvents.receive(paid);
+        assertEquals(OrderStatus.CANCELLED, repository.findById(order).orElseThrow().status());
+        assertEquals(PaymentStatus.REFUNDED, repository.findById(order).orElseThrow().paymentStatus());
+        assertEquals(0, count("payment_refund_intents", "order_id", order));
+    }
+
+    @Test void inventoryCommitEventConfirmsCodOnce() {
+        UUID group = UuidV7.generate(), order = UuidV7.generate(), event = UUID.randomUUID();
+        internalController.create("test-token", group.toString(),
+                request(group, List.of(child(order, "COD")), "COD"));
+        UUID reservation = jdbc.query("SELECT reservation_id FROM inventory_commit_intents WHERE order_id=?",
+                (rs, row) -> UuidBinary.decode(rs.getBytes(1)), UuidBinary.encode(order)).getFirst();
+        String value = json.writeValueAsString(Map.of("reservation_id", reservation.toString(),
+                "order_id", order.toString(), "status", "COMMITTED"));
+        var record = new org.apache.kafka.clients.consumer.ConsumerRecord<String, String>(
+                "inventory.events.v1", 0, 0, reservation.toString(), value);
+        record.headers().add("event_id", event.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        record.headers().add("event_type", "inventory.reservation.committed".getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        inventoryEvents.receive(record);
+        inventoryEvents.receive(record);
+
+        assertEquals(OrderStatus.CONFIRMED, repository.findById(order).orElseThrow().status());
+        assertEquals(1, count("processed_events", "event_id", event));
+        assertEquals(1, jdbc.queryForObject("SELECT COUNT(*) FROM outbox_events WHERE aggregate_id=? AND event_type='order.confirmed'",
+                Integer.class, UuidBinary.encode(order)));
+        var confirmed = json.readTree(jdbc.queryForObject(
+                "SELECT payload FROM outbox_events WHERE aggregate_id=? AND event_type='order.confirmed'",
+                String.class, UuidBinary.encode(order)));
+        assertEquals(TEST_BUYER.toString(), confirmed.path("buyer").path("user_id").asText());
+        assertEquals("Buyer", confirmed.path("display_name").asText());
+        assertTrue(confirmed.path("order_code").asText().startsWith("TC-"));
+    }
+
+    @Test void paymentSuccessCreatesCommitIntentsAndPaidEventsOnce() {
+        UUID group = UuidV7.generate(), first = UuidV7.generate(), second = UuidV7.generate();
+        internalController.create("test-token", group.toString(),
+                request(group, List.of(child(first, "VNPAY"), child(second, "VNPAY")), "VNPAY"));
+        UUID payment = UUID.randomUUID(), event = UUID.randomUUID();
+        jdbc.update("UPDATE payment_create_intents SET status='CREATED',payment_id=? WHERE checkout_group_id=?",
+                UuidBinary.encode(payment), UuidBinary.encode(group));
+        jdbc.update("UPDATE orders SET payment_id=? WHERE checkout_group_id=?",
+                UuidBinary.encode(payment), UuidBinary.encode(group));
+        String value = json.writeValueAsString(Map.of("paymentId", Map.of("value", payment.toString()),
+                "capturedAmount", Map.of("amount", 1820, "currency", "VND"),
+                "occurredAt", "2026-12-14T00:00:00Z"));
+        var record = new org.apache.kafka.clients.consumer.ConsumerRecord<String, String>(
+                "payment.events.v1", 0, 0, payment.toString(), value);
+        record.headers().add("event_id", event.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        record.headers().add("event_type", "payment.succeeded".getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        paymentEvents.receive(record);
+        paymentEvents.receive(record);
+
+        assertEquals(PaymentStatus.SUCCESS, repository.findById(first).orElseThrow().paymentStatus());
+        assertEquals(OrderStatus.PENDING_PAYMENT, repository.findById(first).orElseThrow().status());
+        assertEquals(1, count("inventory_commit_intents", "order_id", first));
+        assertEquals(1, count("inventory_commit_intents", "order_id", second));
+        assertEquals(1, count("processed_events", "event_id", event));
+        assertEquals(1, jdbc.queryForObject("SELECT COUNT(*) FROM outbox_events WHERE aggregate_id=? AND event_type='order.paid'",
+                Integer.class, UuidBinary.encode(first)));
+    }
 
     @Test void httpCreateAndRecoverySupportTwoShopOrders() throws Exception {
         UUID group = UuidV7.generate(), first = UuidV7.generate(), second = UuidV7.generate();
@@ -71,6 +308,9 @@ class OrderRepositoryIntegrationTest {
         assertEquals(2, count("orders", "checkout_group_id", group));
         assertEquals(1, count("inventory_commit_intents", "order_id", first));
         assertEquals(1, count("inventory_commit_intents", "order_id", second));
+        assertEquals(1, count("payment_create_intents", "checkout_group_id", group));
+        assertNotNull(jdbc.queryForObject("SELECT reservation_expires_at FROM orders WHERE id=?",
+                java.sql.Timestamp.class, UuidBinary.encode(first)));
     }
 
     @Test void internalCreateReplaysExactResponseAndRejectsChangedBody() {
@@ -182,14 +422,14 @@ class OrderRepositoryIntegrationTest {
         repository.saveGraph(graph, history(graph, UUID.randomUUID()), event(graph, UUID.randomUUID(), "{}"), null);
         Instant now = Instant.parse("2026-01-01T00:01:00Z");
         var history = new OrderHistory(UUID.randomUUID(), graph.order().id(), OrderHistory.Type.STATUS_CHANGED,
-                OrderStatus.PENDING_PAYMENT, OrderStatus.CONFIRMED, OrderHistory.Source.PAYMENT, null, now);
-        var event = new OutboxEvent(UUID.randomUUID(), "ORDER", graph.order().id(), "order.processing", 1, "{}", now);
-        repository.transition(graph.order().id(), 0, OrderStatus.PENDING_PAYMENT, OrderStatus.CONFIRMED, now, history, event);
+                OrderStatus.PENDING_PAYMENT, OrderStatus.CANCELLED, OrderHistory.Source.PAYMENT, null, now);
+        var event = new OutboxEvent(UUID.randomUUID(), "ORDER", graph.order().id(), "order.cancelled", 1, "{}", now);
+        repository.transition(graph.order().id(), 0, OrderStatus.PENDING_PAYMENT, OrderStatus.CANCELLED, now, history, event);
         assertThrows(IllegalStateException.class, () -> repository.transition(graph.order().id(), 0,
-                OrderStatus.PENDING_PAYMENT, OrderStatus.CONFIRMED, now,
+                OrderStatus.PENDING_PAYMENT, OrderStatus.CANCELLED, now,
                 new OrderHistory(UUID.randomUUID(), graph.order().id(), OrderHistory.Type.STATUS_CHANGED,
-                        OrderStatus.PENDING_PAYMENT, OrderStatus.CONFIRMED, OrderHistory.Source.PAYMENT, null, now),
-                new OutboxEvent(UUID.randomUUID(), "ORDER", graph.order().id(), "order.processing", 1, "{}", now)));
+                        OrderStatus.PENDING_PAYMENT, OrderStatus.CANCELLED, OrderHistory.Source.PAYMENT, null, now),
+                new OutboxEvent(UUID.randomUUID(), "ORDER", graph.order().id(), "order.cancelled", 1, "{}", now)));
         assertEquals(2, repository.findHistory(graph.order().id()).size());
         assertEquals(2, count("outbox_events", "aggregate_id", graph.order().id()));
     }

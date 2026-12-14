@@ -23,6 +23,11 @@ spring:
     consumer:
       group-id: ${KAFKA_CONSUMER_GROUP_ID:order-service-local}
       auto-offset-reset: earliest
+      key-deserializer: org.apache.kafka.common.serialization.StringDeserializer
+      value-deserializer: org.apache.kafka.common.serialization.StringDeserializer
+    producer:
+      key-serializer: org.apache.kafka.common.serialization.StringSerializer
+      value-serializer: org.apache.kafka.common.serialization.StringSerializer
 
 management:
   endpoints:
@@ -46,5 +51,15 @@ order:
     auth-user-token: ${AUTH_USER_INTERNAL_TOKEN:}
     payment-base-url: ${PAYMENT_SERVICE_BASE_URL:http://localhost:8081}
     inventory-base-url: ${INVENTORY_SERVICE_BASE_URL:http://localhost:8082}
+    payment-token: ${PAYMENT_ORDER_INTERNAL_TOKEN:}
+    inventory-token: ${INVENTORY_INTERNAL_TOKEN:}
     shipment-base-url: ${SHIPMENT_SERVICE_BASE_URL:http://localhost:8083}
     checkout-base-url: ${CHECKOUT_SERVICE_BASE_URL:http://localhost:8084}
+  phase3:
+    enabled: ${ORDER_PHASE3_ENABLED:false}
+    consumer-enabled: ${ORDER_PHASE3_CONSUMER_ENABLED:${ORDER_PHASE3_ENABLED:false}}
+    poll-ms: ${ORDER_PHASE3_POLL_MS:5000}
+  kafka:
+    payment-events-topic: ${PAYMENT_EVENTS_TOPIC:payment.events.v1}
+    inventory-events-topic: ${INVENTORY_EVENTS_TOPIC:inventory.events.v1}
+    order-events-topic: ${ORDER_EVENTS_TOPIC:order.events.v1}

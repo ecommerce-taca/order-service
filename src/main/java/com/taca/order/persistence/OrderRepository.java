@@ -92,10 +92,11 @@ public class OrderRepository {
         if (history.type() != OrderHistory.Type.STATUS_CHANGED || history.fromStatus() != from
                 || history.toStatus() != to || !history.occurredAt().equals(now))
             throw new IllegalArgumentException("History does not describe transition");
-        String guard = from == OrderStatus.PENDING_INVENTORY
-                ? " AND EXISTS (SELECT 1 FROM inventory_commit_intents i WHERE i.order_id = orders.id AND i.status = '"
-                    + (to == OrderStatus.CONFIRMED ? "COMMITTED" : "EXPIRED") + "')"
+        String guard = to == OrderStatus.CONFIRMED
+                ? " AND EXISTS (SELECT 1 FROM inventory_commit_intents i WHERE i.order_id = orders.id AND i.status = 'COMMITTED')"
                 : "";
+        if (from == OrderStatus.PENDING_PAYMENT && to == OrderStatus.CONFIRMED)
+            guard += " AND payment_status='SUCCESS'";
         int updated = jdbc.update("UPDATE orders SET status = ?, version = version + 1, updated_at = ? "
                         + "WHERE id = ? AND version = ? AND status = ?" + guard,
                 to.name(), Timestamp.from(now), UuidBinary.encode(id), expectedVersion, from.name());
@@ -106,9 +107,9 @@ public class OrderRepository {
 
     @Transactional
     public void markInventoryCommitted(UUID orderId, UUID reservationId, Instant committedAt) {
-        int updated = jdbc.update("UPDATE inventory_commit_intents SET status='COMMITTED', committed_at=?, updated_at=? WHERE order_id=? AND reservation_id=? AND status='PENDING' AND reservation_expires_at>?",
+        int updated = jdbc.update("UPDATE inventory_commit_intents SET status='COMMITTED', committed_at=?, updated_at=? WHERE order_id=? AND reservation_id=? AND status='PENDING'",
                 Timestamp.from(committedAt), Timestamp.from(committedAt), UuidBinary.encode(orderId),
-                UuidBinary.encode(reservationId), Timestamp.from(committedAt));
+                UuidBinary.encode(reservationId));
         if (updated != 1) throw new IllegalStateException("Commit intent missing, expired or already resolved");
     }
 
@@ -117,6 +118,13 @@ public class OrderRepository {
         int updated = jdbc.update("UPDATE inventory_commit_intents SET status='EXPIRED', updated_at=? WHERE order_id=? AND reservation_id=? AND status='PENDING' AND reservation_expires_at<=?",
                 Timestamp.from(now), UuidBinary.encode(orderId), UuidBinary.encode(reservationId), Timestamp.from(now));
         if (updated != 1) throw new IllegalStateException("Commit intent not due for expiry");
+    }
+
+    @Transactional
+    public void markInventoryUnavailable(UUID orderId, UUID reservationId, Instant now) {
+        int updated = jdbc.update("UPDATE inventory_commit_intents SET status='EXPIRED', updated_at=? WHERE order_id=? AND reservation_id=? AND status='PENDING'",
+                Timestamp.from(now), UuidBinary.encode(orderId), UuidBinary.encode(reservationId));
+        if (updated != 1) throw new IllegalStateException("Commit intent not pending");
     }
 
     public List<OrderHistory> findHistory(UUID orderId) {
@@ -150,6 +158,11 @@ public class OrderRepository {
         jdbc.update("INSERT INTO outbox_events (event_id, aggregate_type, aggregate_id, event_type, schema_version, payload, occurred_at, attempt_count) VALUES (?,?,?,?,?,?,?,0)",
                 UuidBinary.encode(event.eventId()), event.aggregateType(), UuidBinary.encode(event.aggregateId()),
                 event.eventType(), event.schemaVersion(), event.payload(), Timestamp.from(event.occurredAt()));
+    }
+
+    @Transactional
+    public void appendOutbox(OutboxEvent event) {
+        insertOutbox(event);
     }
 
     private OrderSnapshot map(ResultSet rs, int row) throws SQLException {
