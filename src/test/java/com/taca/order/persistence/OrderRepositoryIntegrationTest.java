@@ -57,6 +57,7 @@ class OrderRepositoryIntegrationTest {
     @Autowired InventoryEventConsumer inventoryEvents;
     @Autowired TransactionTemplate transactionTemplate;
     @Autowired OrderCompensation compensation;
+    @Autowired com.taca.order.cancel.OrderCancellationService cancellationService;
 
     @Test void failedCommitRetriesSameKeyAndConfirmsAfterDependencyRecovers() {
         UUID group = UuidV7.generate(), order = UuidV7.generate();
@@ -459,6 +460,148 @@ class OrderRepositoryIntegrationTest {
                 confirmedAt, history, event);
         assertEquals(OrderStatus.CONFIRMED, repository.findById(cod.id()).orElseThrow().status());
         assertEquals(2, repository.findHistory(cod.id()).size());
+    }
+
+    @Test void buyerAndSellerReadsEnforceOwnershipMaskingPaginationAndInvoiceState() throws Exception {
+        var base = graph();
+        var old = base.order();
+        var snapshot = new OrderSnapshot(old.id(), old.orderNumber(), old.checkoutGroupId(), old.buyerUserId(),
+                old.buyerEmail(), old.shopId(), old.shopNameSnapshot(), old.status(), old.amounts(),
+                old.paymentMethod(), old.paymentStatus(),
+                "{\"recipient_name\":\"Nguyen Van A\",\"phone\":\"0912345678\",\"line1\":\"12 Main\"}", 0, old.createdAt());
+        var graph = new OrderAggregate(snapshot, base.items(), base.vouchers(), base.invoice());
+        repository.saveGraph(graph, history(graph, UuidV7.generate()), event(graph, UuidV7.generate(), "{}"), null);
+        String path = "/orders/" + snapshot.id();
+        String buyer = snapshot.buyerUserId().toString();
+        String seller = "/seller/orders/" + snapshot.id();
+        var buyerDetail = mockMvc.perform(get(path).header("X-User-ID", buyer)).andExpect(status().isOk())
+                .andReturn().getResponse().getContentAsString();
+        assertTrue(buyerDetail.contains("09****678"));
+        assertFalse(buyerDetail.contains("0912345678"));
+        assertTrue(buyerDetail.contains("Product"));
+        mockMvc.perform(get(path).header("X-User-ID", UUID.randomUUID())).andExpect(status().isNotFound());
+        String timeline = mockMvc.perform(get(path + "/status").header("X-User-ID", buyer)).andExpect(status().isOk())
+                .andReturn().getResponse().getContentAsString();
+        assertTrue(timeline.contains("PENDING_PAYMENT"));
+        assertFalse(timeline.contains("payment_status"));
+        String pending = mockMvc.perform(get(path + "/invoice").header("X-User-ID", buyer)).andExpect(status().isConflict())
+                .andReturn().getResponse().getContentAsString();
+        assertTrue(pending.contains("ORDER_INVOICE_NOT_READY"));
+        String buyerList = mockMvc.perform(get("/orders").header("X-User-ID", buyer).param("page", "1")
+                .param("size", "1")).andExpect(status().isOk()).andReturn().getResponse().getContentAsString();
+        assertTrue(buyerList.contains("\"total\":1"));
+        mockMvc.perform(get("/orders").header("X-User-ID", buyer).param("page", "0")).andExpect(status().isBadRequest());
+        mockMvc.perform(get("/orders").header("X-User-ID", buyer).param("size", "101")).andExpect(status().isBadRequest());
+        mockMvc.perform(get("/orders").header("X-User-ID", buyer).param("status", "UNKNOWN")).andExpect(status().isBadRequest());
+        String sellerDetail = mockMvc.perform(get(seller).header("X-User-ID", UUID.randomUUID())
+                .header("X-User-Roles", "SELLER").header("X-User-Shop-Scope", snapshot.shopId()))
+                .andExpect(status().isOk()).andReturn().getResponse().getContentAsString();
+        assertTrue(sellerDetail.contains("Nguyen V. A."));
+        assertFalse(sellerDetail.contains("Nguyen Van A"));
+        assertFalse(sellerDetail.contains("0912345678"));
+        String sellerList = mockMvc.perform(get("/seller/orders").header("X-User-ID", UUID.randomUUID())
+                .header("X-User-Roles", "SELLER").header("X-User-Shop-Scope", snapshot.shopId()))
+                .andExpect(status().isOk()).andReturn().getResponse().getContentAsString();
+        assertTrue(sellerList.contains("Nguyen V. A."));
+        mockMvc.perform(get(seller).header("X-User-ID", UUID.randomUUID()).header("X-User-Roles", "SELLER")
+                .header("X-User-Shop-Scope", UUID.randomUUID())).andExpect(status().isNotFound());
+        mockMvc.perform(get("/seller/orders").header("X-User-ID", UUID.randomUUID())
+                .header("X-User-Roles", "SELLER").header("X-User-Shop-Scope", snapshot.shopId())
+                .param("shop_id", UUID.randomUUID().toString())).andExpect(status().isForbidden());
+        jdbc.update("UPDATE invoices SET status='ISSUED',invoice_number='INV-1',pdf_url='https://example.test/invoice.pdf',issued_at=NOW(6) WHERE order_id=?",
+                UuidBinary.encode(snapshot.id()));
+        mockMvc.perform(get(path + "/invoice").header("X-User-ID", buyer)).andExpect(status().isOk());
+        mockMvc.perform(get(seller + "/invoice").header("X-User-ID", UUID.randomUUID())
+                .header("X-User-Roles", "SELLER").header("X-User-Shop-Scope", snapshot.shopId()))
+                .andExpect(status().isOk());
+    }
+
+    @Test void buyerCancellationIsAtomicAndReplayDoesNotDuplicateEffects() throws Exception {
+        var graph = graph();
+        repository.saveGraph(graph, history(graph, UuidV7.generate()), event(graph, UuidV7.generate(), "{}"), null);
+        UUID id = graph.order().id();
+        String path = "/orders/" + id + "/cancel";
+        String body = "{\"reason\":\"Changed mind\",\"version\":0}";
+        String key = "cancel-test-" + id;
+        var first = cancellationService.cancel(id, graph.order().buyerUserId(), null, false, key, "Changed mind", 0);
+        var replay = mockMvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.patch(path)
+                .header("X-User-ID", graph.order().buyerUserId()).header("Idempotency-Key", key)
+                .contentType("application/json").content(body)).andExpect(status().isOk())
+                .andReturn().getResponse().getContentAsString();
+        assertEquals(first, replay);
+        assertEquals(OrderStatus.CANCELLED, repository.findById(id).orElseThrow().status());
+        assertEquals(1, count("voucher_recalc_requests", "order_id", id));
+        assertEquals(2, repository.findHistory(id).size());
+        assertEquals(2, count("outbox_events", "aggregate_id", id));
+        var checkout = org.mockito.Mockito.mock(com.taca.order.cancel.CheckoutRecalcClient.class);
+        org.mockito.Mockito.when(checkout.recalculate(org.mockito.ArgumentMatchers.eq(graph.order().checkoutGroupId()),
+                org.mockito.ArgumentMatchers.eq("cancel-" + id), org.mockito.ArgumentMatchers.anyString()))
+                .thenReturn(json.readTree("{\"checkout_group_id\":\"" + graph.order().checkoutGroupId() + "\",\"orders\":[]}"));
+        new com.taca.order.cancel.VoucherRecalcWorker(jdbc, checkout, transactionTemplate).process();
+        assertEquals("DONE", jdbc.queryForObject("SELECT status FROM voucher_recalc_requests WHERE order_id=?",
+                String.class, UuidBinary.encode(id)));
+        mockMvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.patch(path)
+                .header("X-User-ID", graph.order().buyerUserId()).header("Idempotency-Key", key)
+                .contentType("application/json").content("{\"reason\":\"Different\",\"version\":0}"))
+                .andExpect(status().isConflict());
+        mockMvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.patch(path)
+                .header("X-User-ID", UUID.randomUUID()).header("Idempotency-Key", "other-" + id)
+                .contentType("application/json").content(body)).andExpect(status().isNotFound());
+    }
+
+    @Test void sellerCancellationRequiresScopeAndConfirmedOrProcessing() throws Exception {
+        var graph = graph();
+        repository.saveGraph(graph, history(graph, UuidV7.generate()), event(graph, UuidV7.generate(), "{}"), null);
+        UUID id = graph.order().id();
+        String path = "/seller/orders/" + id + "/cancel";
+        String body = "{\"reason\":\"OUT_OF_STOCK\",\"version\":0}";
+        var request = org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post(path)
+                .header("X-User-ID", UUID.randomUUID()).header("X-User-Roles", "SELLER")
+                .header("X-User-Shop-Scope", graph.order().shopId()).header("Idempotency-Key", "seller-" + id)
+                .contentType("application/json").content(body);
+        mockMvc.perform(request).andExpect(status().isConflict());
+        jdbc.update("UPDATE orders SET status='CONFIRMED' WHERE id=?", UuidBinary.encode(id));
+        mockMvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post(path)
+                .header("X-User-ID", UUID.randomUUID()).header("X-User-Roles", "SELLER")
+                .header("X-User-Shop-Scope", UUID.randomUUID()).header("Idempotency-Key", "wrong-shop-" + id)
+                .contentType("application/json").content(body)).andExpect(status().isNotFound());
+        mockMvc.perform(request).andExpect(status().isOk());
+        assertEquals(OrderStatus.CANCELLED, repository.findById(id).orElseThrow().status());
+    }
+
+    @Test void buyerCancellingPendingVnpayChildCancelsWholePaymentGroup() {
+        UUID group = UuidV7.generate(), first = UuidV7.generate(), second = UuidV7.generate();
+        internalController.create("test-token", group.toString(),
+                request(group, List.of(child(first, "VNPAY"), child(second, "VNPAY")), "VNPAY"));
+        cancellationService.cancel(first, TEST_BUYER, null, false, "cancel-pending-" + first, "Changed mind", 0);
+        assertEquals(OrderStatus.CANCELLED, repository.findById(first).orElseThrow().status());
+        assertEquals(OrderStatus.CANCELLED, repository.findById(second).orElseThrow().status());
+        String snapshot = jdbc.queryForObject("SELECT request_snapshot FROM voucher_recalc_requests WHERE order_id=?",
+                String.class, UuidBinary.encode(first));
+        assertTrue(snapshot.contains(first.toString()));
+        assertTrue(snapshot.contains(second.toString()));
+        assertEquals(1, count("voucher_recalc_requests", "order_id", first));
+    }
+
+    @Test void partialRefundCompletionOnlyMarksCancelledOrderRefunded() {
+        UUID group = UuidV7.generate(), first = UuidV7.generate(), second = UuidV7.generate();
+        UUID payment = UUID.randomUUID(), refund = UUID.randomUUID();
+        internalController.create("test-token", group.toString(),
+                request(group, List.of(child(first, "VNPAY"), child(second, "VNPAY")), "VNPAY"));
+        jdbc.update("UPDATE payment_create_intents SET status='CREATED',payment_id=? WHERE checkout_group_id=?",
+                UuidBinary.encode(payment), UuidBinary.encode(group));
+        jdbc.update("UPDATE orders SET status='CONFIRMED',payment_status='SUCCESS',payment_id=? WHERE checkout_group_id=?",
+                UuidBinary.encode(payment), UuidBinary.encode(group));
+        cancellationService.cancel(first, TEST_BUYER, null, false, "partial-" + first, "Changed mind", 0);
+        assertEquals(910L, jdbc.queryForObject("SELECT amount FROM payment_refund_intents WHERE order_id=?",
+                Long.class, UuidBinary.encode(first)));
+        jdbc.update("UPDATE payment_refund_intents SET status='REQUESTED',refund_id=? WHERE order_id=?",
+                UuidBinary.encode(refund), UuidBinary.encode(first));
+        var client = org.mockito.Mockito.mock(OrderIntegrationClient.class);
+        org.mockito.Mockito.when(client.refundStatus(refund)).thenReturn(json.readTree("{\"status\":\"SUCCESS\"}"));
+        new Phase3Worker(jdbc, transactionTemplate, repository, client, json, compensation).process();
+        assertEquals(PaymentStatus.REFUNDED, repository.findById(first).orElseThrow().paymentStatus());
+        assertEquals(PaymentStatus.SUCCESS, repository.findById(second).orElseThrow().paymentStatus());
     }
 
     private int count(String table, String column, UUID id) {

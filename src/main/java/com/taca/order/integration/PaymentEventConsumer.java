@@ -68,9 +68,12 @@ public class PaymentEventConsumer {
             if (updated == 0) throw new IllegalStateException("Unknown checkout group or conflicting payment id");
             jdbc.update("UPDATE payment_create_intents SET payment_id=?,updated_at=NOW(6) WHERE checkout_group_id=? AND (payment_id IS NULL OR payment_id=?)",
                     UuidBinary.encode(paymentId), UuidBinary.encode(group), UuidBinary.encode(paymentId));
-            if ("COD".equals(orders.findById(expectedOrders.getFirst()).orElseThrow().paymentMethod())
-                    && expectedOrders.stream().anyMatch(orderId -> orders.findById(orderId).orElseThrow().status() == OrderStatus.CANCELLED))
-                compensation.scheduleCodVoid(group, paymentId);
+            if ("COD".equals(orders.findById(expectedOrders.getFirst()).orElseThrow().paymentMethod())) {
+                var cancelled = expectedOrders.stream().filter(orderId ->
+                        orders.findById(orderId).orElseThrow().status() == OrderStatus.CANCELLED).toList();
+                if (cancelled.size() == expectedOrders.size()) compensation.scheduleCodVoid(group, paymentId);
+                else cancelled.forEach(orderId -> compensation.scheduleCodOrderVoid(orderId, paymentId));
+            }
             return;
         }
         if (groupIds.size() != 1) throw new IllegalStateException("Unknown payment id; retry after create reconciliation");

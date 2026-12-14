@@ -51,6 +51,8 @@ public class Phase3Worker {
                 (rs, n) -> UuidBinary.decode(rs.getBytes(1)))) processRefund(order);
         for (UUID group : jdbc.query("SELECT checkout_group_id FROM payment_cod_void_intents WHERE status='PENDING' AND (next_attempt_at IS NULL OR next_attempt_at<=NOW(6)) LIMIT 20",
                 (rs, n) -> UuidBinary.decode(rs.getBytes(1)))) voidCod(group);
+        for (UUID order : jdbc.query("SELECT order_id FROM payment_cod_order_void_intents WHERE status='PENDING' AND (next_attempt_at IS NULL OR next_attempt_at<=NOW(6)) LIMIT 20",
+                (rs, n) -> UuidBinary.decode(rs.getBytes(1)))) voidCodOrder(order);
         timeoutExpiredPayments();
     }
 
@@ -62,7 +64,8 @@ public class Phase3Worker {
                         rs.getLong("shipping_fee") - rs.getLong("freeship_discount")),
                 UuidBinary.encode(group));
         if (rows.isEmpty()) return;
-        if (rows.stream().anyMatch(row -> "CANCELLED".equals(row.status()))) {
+        if (rows.stream().anyMatch(row -> "CANCELLED".equals(row.status()))
+                && "VNPAY".equals(rows.getFirst().method())) {
             jdbc.update("UPDATE payment_create_intents SET status='FAILED',last_error='ORDER_CANCELLED',updated_at=NOW(6) WHERE checkout_group_id=? AND status='PENDING'",
                     UuidBinary.encode(group));
             return;
@@ -105,8 +108,11 @@ public class Phase3Worker {
                         UuidBinary.encode(paymentId), url, UuidBinary.encode(group));
                 jdbc.update("UPDATE orders SET payment_id=?,updated_at=NOW(6) WHERE checkout_group_id=? AND payment_id IS NULL",
                         UuidBinary.encode(paymentId), UuidBinary.encode(group));
-                if (rows.stream().anyMatch(row -> "CANCELLED".equals(orders.findById(row.id()).orElseThrow().status().name()))
-                        && "COD".equals(rows.getFirst().method())) compensation.scheduleCodVoid(group, paymentId);
+                if ("COD".equals(rows.getFirst().method())) {
+                    var cancelled = rows.stream().filter(row -> orders.findById(row.id()).orElseThrow().status() == OrderStatus.CANCELLED).toList();
+                    if (cancelled.size() == rows.size()) compensation.scheduleCodVoid(group, paymentId);
+                    else cancelled.forEach(row -> compensation.scheduleCodOrderVoid(row.id(), paymentId));
+                }
             });
         } catch (RuntimeException ex) {
             retry("payment_create_intents", "checkout_group_id", group);
@@ -232,8 +238,19 @@ public class Phase3Worker {
                     tx.executeWithoutResult(s -> {
                         jdbc.update("UPDATE payment_refund_intents SET status='SUCCEEDED',updated_at=NOW(6) WHERE order_id=? AND status='REQUESTED'",
                                 UuidBinary.encode(orderId));
-                        jdbc.update("UPDATE orders SET payment_status='REFUNDED',updated_at=NOW(6) WHERE checkout_group_id=? AND payment_id=? AND payment_status='SUCCESS'",
-                                UuidBinary.encode(groupId), UuidBinary.encode(intent.paymentId()));
+                        Long paid = jdbc.queryForObject("SELECT SUM(grand_total) FROM orders WHERE checkout_group_id=?",
+                                Long.class, UuidBinary.encode(groupId));
+                        Long refunded = jdbc.queryForObject("SELECT COALESCE(SUM(amount),0) FROM payment_refund_intents "
+                                        + "WHERE payment_id=? AND status='SUCCEEDED'", Long.class, UuidBinary.encode(intent.paymentId()));
+                        if (paid != null && paid.equals(refunded)) {
+                            jdbc.update("UPDATE orders SET payment_status='REFUNDED',updated_at=NOW(6) "
+                                            + "WHERE checkout_group_id=? AND payment_id=? AND payment_status='SUCCESS'",
+                                    UuidBinary.encode(groupId), UuidBinary.encode(intent.paymentId()));
+                        } else if (intent.amount() == orders.findById(orderId).orElseThrow().amounts().grandTotal()) {
+                            jdbc.update("UPDATE orders SET payment_status='REFUNDED',updated_at=NOW(6) "
+                                            + "WHERE id=? AND payment_id=? AND payment_status='SUCCESS'",
+                                    UuidBinary.encode(orderId), UuidBinary.encode(intent.paymentId()));
+                        }
                     });
                 } else if ("FAILED".equals(status)) {
                     jdbc.update("UPDATE payment_refund_intents SET status='FAILED',last_error='REFUND_FAILED',updated_at=NOW(6) WHERE order_id=? AND status='REQUESTED'",
@@ -302,4 +319,19 @@ public class Phase3Worker {
                                 String status, long amount, long shippingFee) { }
     private record CommitIntent(UUID reservationId, String key, Instant expiresAt) { }
     private record RefundIntent(UUID paymentId, String key, long amount, String reason, String status, UUID refundId) { }
+
+    private void voidCodOrder(UUID orderId) {
+        var intents = jdbc.query("SELECT payment_id,idempotency_key FROM payment_cod_order_void_intents WHERE order_id=? AND status='PENDING'",
+                (rs, n) -> Map.entry(UuidBinary.decode(rs.getBytes(1)), rs.getString(2)), UuidBinary.encode(orderId));
+        if (intents.isEmpty()) return;
+        var intent = intents.getFirst();
+        try {
+            JsonNode result = client.voidCodOrder(intent.getKey(), orderId, intent.getValue());
+            if (!"FAILED".equals(result.path("status").asText()) ||
+                    !orderId.toString().equals(result.path("order_id").asText()))
+                throw new IllegalStateException("COD order void result mismatch");
+            jdbc.update("UPDATE payment_cod_order_void_intents SET status='DONE',updated_at=NOW(6) WHERE order_id=? AND status='PENDING'",
+                    UuidBinary.encode(orderId));
+        } catch (RuntimeException ex) { retry("payment_cod_order_void_intents", "order_id", orderId); }
+    }
 }
