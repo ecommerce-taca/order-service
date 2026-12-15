@@ -45,15 +45,24 @@ logging:
       console: logstash
 
 order:
+  export:
+    minio-endpoint: ${ORDER_MINIO_ENDPOINT:http://localhost:9000}
+    minio-access-key: ${ORDER_MINIO_ACCESS_KEY:}
+    minio-secret-key: ${ORDER_MINIO_SECRET_KEY:}
+    bucket: ${ORDER_EXPORT_BUCKET:order-exports}
+    ttl-seconds: ${ORDER_EXPORT_URL_TTL_SECONDS:1800}
+    max-rows: ${ORDER_EXPORT_MAX_ROWS:10000}
   security:
     internal-token: ${ORDER_INTERNAL_TOKEN:}
   integrations:
     auth-user-token: ${AUTH_USER_INTERNAL_TOKEN:}
+    auth-user-base-url: ${AUTH_USER_SERVICE_BASE_URL:http://localhost:8081}
     payment-base-url: ${PAYMENT_SERVICE_BASE_URL:http://localhost:8081}
     inventory-base-url: ${INVENTORY_SERVICE_BASE_URL:http://localhost:8082}
     payment-token: ${PAYMENT_ORDER_INTERNAL_TOKEN:}
     inventory-token: ${INVENTORY_INTERNAL_TOKEN:}
     shipment-base-url: ${SHIPMENT_SERVICE_BASE_URL:http://localhost:8083}
+    shipment-token: ${SHIPMENT_INTERNAL_TOKEN:}
     checkout-base-url: ${CHECKOUT_SERVICE_BASE_URL:http://localhost:8084}
     checkout-token: ${CHECKOUT_INTERNAL_TOKEN:}
   phase3:
@@ -64,3 +73,4 @@ order:
     payment-events-topic: ${PAYMENT_EVENTS_TOPIC:payment.events.v1}
     inventory-events-topic: ${INVENTORY_EVENTS_TOPIC:inventory.events.v1}
     order-events-topic: ${ORDER_EVENTS_TOPIC:order.events.v1}
+    shipment-events-topic: ${SHIPMENT_EVENTS_TOPIC:shipment.events.v1}

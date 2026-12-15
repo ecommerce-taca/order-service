@@ -1,6 +1,7 @@
 package com.taca.order.read;
 
 import com.taca.order.persistence.UuidBinary;
+import com.taca.order.fulfillment.ShipmentIdCodec;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.time.Instant;
@@ -82,8 +83,10 @@ public class OrderReadRepository {
 
     private static Map<String, Object> row(ResultSet rs) throws SQLException {
         Map<String, Object> m = new LinkedHashMap<>();
-        for (String key : List.of("id", "checkout_group_id", "buyer_user_id", "shop_id", "payment_id", "shipment_id"))
+        for (String key : List.of("id", "checkout_group_id", "buyer_user_id", "shop_id", "payment_id"))
             m.put(key, uuid(rs, key));
+        byte[] shipment = rs.getBytes("shipment_id");
+        m.put("shipment_id", shipment == null ? null : ShipmentIdCodec.format(UuidBinary.decode(shipment)));
         for (String key : List.of("order_number", "shop_name_snapshot", "status", "payment_method", "payment_status",
                 "address_snapshot", "shipment_status", "carrier", "tracking_code")) m.put(key, rs.getString(key));
         for (String key : List.of("subtotal", "shop_discount", "platform_discount", "shipping_fee", "freeship_discount",

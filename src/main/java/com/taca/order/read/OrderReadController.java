@@ -78,7 +78,7 @@ public class OrderReadController {
         catch (IllegalArgumentException ex) { throw new OrderRequestException("ORDER_INVALID_INPUT", HttpStatus.BAD_REQUEST, "orderId không hợp lệ"); }
     }
 
-    private static List<UUID> shops(String user, String roles, String scope, String requested) {
+    public static List<UUID> shops(String user, String roles, String scope, String requested) {
         user(user);
         if (roles == null || java.util.Arrays.stream(roles.split(",")).map(String::trim)
                 .noneMatch(role -> role.equals("SELLER") || role.equals("SELLER_STAFF")))
