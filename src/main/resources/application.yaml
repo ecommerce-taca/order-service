@@ -74,3 +74,11 @@ order:
     inventory-events-topic: ${INVENTORY_EVENTS_TOPIC:inventory.events.v1}
     order-events-topic: ${ORDER_EVENTS_TOPIC:order.events.v1}
     shipment-events-topic: ${SHIPMENT_EVENTS_TOPIC:shipment.events.v1}
+    invoice-events-topic: ${INVOICE_EVENTS_TOPIC:invoice.events.v1}
+  invoice:
+    enabled: ${ORDER_INVOICE_ENABLED:false}
+    minio-endpoint: ${ORDER_INVOICE_MINIO_ENDPOINT:http://localhost:9000}
+    minio-access-key: ${ORDER_INVOICE_MINIO_ACCESS_KEY:}
+    minio-secret-key: ${ORDER_INVOICE_MINIO_SECRET_KEY:}
+    bucket: ${ORDER_INVOICE_BUCKET:order-invoices}
+    public-base-url: ${ORDER_INVOICE_PUBLIC_BASE_URL:}

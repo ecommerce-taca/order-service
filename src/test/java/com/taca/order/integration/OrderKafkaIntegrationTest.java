@@ -58,6 +58,39 @@ class OrderKafkaIntegrationTest {
     @Autowired KafkaTemplate<String, String> kafka;
     @Autowired ObjectMapper json;
 
+    @Test void invoiceIssuedUsesNotificationTopic() throws Exception {
+        UUID invoiceId = UuidV7.generate(), eventId = UuidV7.generate();
+        String payload = json.writeValueAsString(Map.of("invoice_id", invoiceId.toString(),
+                "order_code", "TC-TEST", "invoice_url", "https://example.test/api/v1/orders/1/invoice/pdf",
+                "buyer", Map.of("user_id", UuidV7.generate().toString(), "email", "buyer@example.test")));
+        jdbc.update("INSERT INTO outbox_events (event_id,aggregate_type,aggregate_id,event_type,schema_version,payload,occurred_at,attempt_count) "
+                        + "VALUES (?,?,?,?,?,?,NOW(6),0)", UuidBinary.encode(eventId), "INVOICE",
+                UuidBinary.encode(invoiceId), "invoice.issued", 1, payload);
+        new OrderOutboxPublisher(jdbc, kafka, json, "order.events.v1", "invoice.events.v1").publish();
+        Properties props = new Properties();
+        props.put(ConsumerConfig.BOOTSTRAP_SERVERS_CONFIG, KAFKA.getBootstrapServers());
+        props.put(ConsumerConfig.GROUP_ID_CONFIG, "invoice-verifier-" + UUID.randomUUID());
+        props.put(ConsumerConfig.AUTO_OFFSET_RESET_CONFIG, "earliest");
+        props.put(ConsumerConfig.KEY_DESERIALIZER_CLASS_CONFIG, StringDeserializer.class);
+        props.put(ConsumerConfig.VALUE_DESERIALIZER_CLASS_CONFIG, StringDeserializer.class);
+        boolean found = false;
+        try (var consumer = new KafkaConsumer<String, String>(props)) {
+            consumer.subscribe(List.of("invoice.events.v1"));
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+            while (!found && System.nanoTime() < deadline) {
+                for (var record : consumer.poll(Duration.ofMillis(300))) {
+                    var envelope = json.readTree(record.value());
+                    if (eventId.toString().equals(envelope.path("event_id").asText())) {
+                        assertEquals("invoice.issued", envelope.path("event_type").asText());
+                        assertEquals("TC-TEST", envelope.path("payload").path("order_code").asText());
+                        found = true;
+                    }
+                }
+            }
+        }
+        assertTrue(found);
+    }
+
     @Test void brokerDeliversPaymentAndInventoryEventsToTransactionalConsumers() throws Exception {
         UUID buyer = UuidV7.generate();
         UUID codGroup = UuidV7.generate(), codOrder = UuidV7.generate();

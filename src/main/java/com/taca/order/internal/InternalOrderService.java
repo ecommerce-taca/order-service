@@ -115,7 +115,9 @@ public class InternalOrderService {
                         number(voucher, "discount_amount")));
             }
             var invoice = new Invoice(UuidV7.generate(), orderId, null, Invoice.Status.PENDING,
-                    amounts.grandTotal(), "{}", null, null);
+                    amounts.grandTotal(), json.writeValueAsString(Map.of("tax_total", amounts.tax(),
+                            "items", items.stream().map(item -> Map.of("sku_id", item.skuId().toString(),
+                                    "tax_rate_bps", item.taxRateBps(), "tax_amount", item.taxAmount())).toList())), null, null);
             OrderAggregate graph;
             try { graph = new OrderAggregate(snapshot, items, vouchers, invoice); }
             catch (IllegalArgumentException ex) { throw invalid(ex.getMessage()); }

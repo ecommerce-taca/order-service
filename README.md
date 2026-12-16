@@ -38,3 +38,7 @@ Seller ACCEPT transitions `CONFIRMED` to `PROCESSING`; bulk ACCEPT processes up 
 GitHub Actions runs `mvn --batch-mode --no-transfer-progress verify` on pull requests, pushes to `main` or `develop`, and manual dispatch. The Ubuntu runner has Docker for Testcontainers; tests start disposable MySQL and Kafka containers. No local `.env`, shared Compose stack, or repository secrets are required for the test job.
 
 JUnit tests named `*Test` run with Surefire; integration tests named `*IT` run with Failsafe during `verify`. Keep external dependency tests self-contained with Testcontainers or test doubles, and add new Testcontainers modules to `pom.xml` when needed. Test reports are uploaded if CI fails. Run the same gate locally with `mvn verify` while Docker is available.
+
+## Invoice issuance
+
+Set `ORDER_INVOICE_ENABLED=true` after configuring `ORDER_INVOICE_MINIO_ENDPOINT`, access key, secret key, bucket and `ORDER_INVOICE_PUBLIC_BASE_URL`. The public base URL must be the Gateway origin reachable by buyers. Enable `ORDER_PHASE3_ENABLED=true` for the outbox publisher. The worker issues invoices after payment succeeds and the order is confirmed. It stores private PDF objects in MinIO and publishes `invoice.issued` through the outbox to `INVOICE_EVENTS_TOPIC`. Buyers download through `/orders/{orderId}/invoice/pdf` after Gateway authentication.

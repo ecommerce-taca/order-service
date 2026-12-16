@@ -39,6 +39,12 @@ import java.util.Map;
 @SpringBootTest(properties = {"server.port=0", "spring.config.import=", "order.security.internal-token=test-token"})
 class OrderRepositoryIntegrationTest {
     @Container static final MySQLContainer MYSQL = new MySQLContainer("mysql:8.4");
+    @Container static final org.testcontainers.containers.GenericContainer<?> MINIO =
+            new org.testcontainers.containers.GenericContainer<>("public.ecr.aws/y9w4h2u9/minio:RELEASE.2025-09-07T16-13-09Z")
+                    .withExposedPorts(9000).withEnv("MINIO_ROOT_USER", "order_minio")
+                    .withEnv("MINIO_ROOT_PASSWORD", "order_minio_local_dev")
+                    .withCommand("server", "/data")
+                    .waitingFor(org.testcontainers.containers.wait.strategy.Wait.forHttp("/minio/health/ready").forPort(9000));
 
     @DynamicPropertySource
     static void database(DynamicPropertyRegistry registry) {
@@ -59,6 +65,27 @@ class OrderRepositoryIntegrationTest {
     @Autowired OrderCompensation compensation;
     @Autowired com.taca.order.cancel.OrderCancellationService cancellationService;
     @Autowired com.taca.order.fulfillment.BulkAcceptService bulkAcceptService;
+
+    @Test void invoiceIssuesOnceAfterPaymentAndDownloadRequiresOwner() throws Exception {
+        var graph = graph(); UUID id = graph.order().id();
+        repository.saveGraph(graph, history(graph, UuidV7.generate()), event(graph, UuidV7.generate(), "{}"), null);
+        var invoices = new com.taca.order.invoice.InvoiceService(jdbc, transactionTemplate, json,
+                "http://" + MINIO.getHost() + ":" + MINIO.getMappedPort(9000),
+                "order_minio", "order_minio_local_dev", "order-invoices-test", "http://localhost:8080");
+        invoices.issue(id);
+        assertEquals("PENDING", jdbc.queryForObject("SELECT status FROM invoices WHERE order_id=?", String.class, UuidBinary.encode(id)));
+        jdbc.update("UPDATE orders SET status='CONFIRMED',payment_status='SUCCESS' WHERE id=?", UuidBinary.encode(id));
+        invoices.issue(id); invoices.issue(id);
+        assertEquals("ISSUED", jdbc.queryForObject("SELECT status FROM invoices WHERE order_id=?", String.class, UuidBinary.encode(id)));
+        assertEquals(1, jdbc.queryForObject("SELECT COUNT(*) FROM outbox_events WHERE event_type='invoice.issued' AND aggregate_id="
+                + "(SELECT id FROM invoices WHERE order_id=?)", Integer.class, UuidBinary.encode(id)));
+        assertTrue(new String(invoices.download(id, graph.order().buyerUserId()), java.nio.charset.StandardCharsets.US_ASCII).startsWith("%PDF-"));
+        assertThrows(OrderRequestException.class, () -> invoices.download(id, UUID.randomUUID()));
+        var controller = new com.taca.order.invoice.InvoiceDownloadController(invoices);
+        assertEquals(org.springframework.http.MediaType.APPLICATION_PDF,
+                controller.download(id, graph.order().buyerUserId().toString()).getHeaders().getContentType());
+        assertThrows(OrderRequestException.class, () -> controller.download(id, UUID.randomUUID().toString()));
+    }
 
     @Test void acceptBulkReplaysAndKeepsPerOrderResults() {
         var first = graph(); var second = graph();

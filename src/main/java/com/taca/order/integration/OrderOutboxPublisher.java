@@ -22,13 +22,21 @@ public class OrderOutboxPublisher {
     private final KafkaTemplate<String, String> kafka;
     private final ObjectMapper json;
     private final String topic;
+    private final String invoiceTopic;
 
+    @org.springframework.beans.factory.annotation.Autowired
     public OrderOutboxPublisher(JdbcTemplate jdbc, KafkaTemplate<String, String> kafka, ObjectMapper json,
-                                @Value("${order.kafka.order-events-topic}") String topic) {
+                                @Value("${order.kafka.order-events-topic}") String topic,
+                                @Value("${order.kafka.invoice-events-topic:invoice.events.v1}") String invoiceTopic) {
         this.jdbc = jdbc;
         this.kafka = kafka;
         this.json = json;
         this.topic = topic;
+        this.invoiceTopic = invoiceTopic;
+    }
+
+    OrderOutboxPublisher(JdbcTemplate jdbc, KafkaTemplate<String, String> kafka, ObjectMapper json, String topic) {
+        this(jdbc, kafka, json, topic, "invoice.events.v1");
     }
 
     @Scheduled(fixedDelayString = "${order.phase3.poll-ms:5000}")
@@ -40,7 +48,7 @@ public class OrderOutboxPublisher {
             try {
                 String envelope = encodeEnvelope(json, event.id(), event.aggregateType(), event.aggregateId(),
                         event.type(), event.version(), event.payload(), event.occurredAt());
-                ProducerRecord<String, String> record = new ProducerRecord<>(topic, event.aggregateId().toString(),
+                ProducerRecord<String, String> record = new ProducerRecord<>(event.type().startsWith("invoice.") ? invoiceTopic : topic, event.aggregateId().toString(),
                         envelope);
                 record.headers().add("event_id", event.id().toString().getBytes(StandardCharsets.UTF_8));
                 record.headers().add("event_type", event.type().getBytes(StandardCharsets.UTF_8));
