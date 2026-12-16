@@ -66,6 +66,53 @@ class OrderRepositoryIntegrationTest {
     @Autowired com.taca.order.cancel.OrderCancellationService cancellationService;
     @Autowired com.taca.order.fulfillment.BulkAcceptService bulkAcceptService;
 
+    @Test void concurrentOutboxPublishersClaimAnEventOnce() throws Exception {
+        var graph = graph(); UUID id = graph.order().id();
+        repository.saveGraph(graph, history(graph, UuidV7.generate()), event(graph, UuidV7.generate(), "{}"), null);
+        var sends = new java.util.concurrent.atomic.AtomicInteger();
+        var producer = org.mockito.Mockito.mock(org.springframework.kafka.core.KafkaTemplate.class);
+        org.mockito.Mockito.when(producer.send(org.mockito.ArgumentMatchers.any(org.apache.kafka.clients.producer.ProducerRecord.class)))
+                .thenAnswer(invocation -> {
+                    org.apache.kafka.clients.producer.ProducerRecord<?, ?> record = invocation.getArgument(0);
+                    if (id.toString().equals(record.key())) sends.incrementAndGet();
+                    return java.util.concurrent.CompletableFuture.completedFuture(null);
+                });
+        var first = new com.taca.order.integration.OrderOutboxPublisher(jdbc, producer, json, "order.events.v1", "invoice.events.v1");
+        var second = new com.taca.order.integration.OrderOutboxPublisher(jdbc, producer, json, "order.events.v1", "invoice.events.v1");
+        try (var executor = java.util.concurrent.Executors.newFixedThreadPool(2)) {
+            var start = new java.util.concurrent.CountDownLatch(1);
+            var a = executor.submit(() -> { start.await(); first.publish(); return null; });
+            var b = executor.submit(() -> { start.await(); second.publish(); return null; });
+            start.countDown(); a.get(); b.get();
+        }
+        assertEquals(1, sends.get());
+    }
+
+    @Test void outboxFailureGoesToDlqAndOperatorCanReplay() {
+        var graph = graph(); UUID id = graph.order().id();
+        repository.saveGraph(graph, history(graph, UuidV7.generate()), event(graph, UuidV7.generate(), "{}"), null);
+        var producer = org.mockito.Mockito.mock(org.springframework.kafka.core.KafkaTemplate.class);
+        org.mockito.Mockito.when(producer.send(org.mockito.ArgumentMatchers.any(org.apache.kafka.clients.producer.ProducerRecord.class)))
+                .thenReturn(java.util.concurrent.CompletableFuture.failedFuture(new IllegalStateException("kafka down")));
+        var publisher = new com.taca.order.integration.OrderOutboxPublisher(jdbc, producer, json,
+                "order.events.v1", "invoice.events.v1");
+        for (int i = 0; i < 10; i++) {
+            publisher.publish();
+            jdbc.update("UPDATE outbox_events SET next_attempt_at=NULL WHERE aggregate_id=?", UuidBinary.encode(id));
+        }
+        assertEquals(10, jdbc.queryForObject("SELECT attempt_count FROM outbox_events WHERE aggregate_id=?",
+                Integer.class, UuidBinary.encode(id)));
+        assertEquals(1, jdbc.queryForObject("SELECT COUNT(*) FROM outbox_events WHERE aggregate_id=? AND dlq_at IS NOT NULL",
+                Integer.class, UuidBinary.encode(id)));
+        UUID eventId = jdbc.queryForObject("SELECT event_id FROM outbox_events WHERE aggregate_id=?",
+                (rs, n) -> UuidBinary.decode(rs.getBytes(1)), UuidBinary.encode(id));
+        var ops = new com.taca.order.integration.OutboxOperationsController(jdbc, "test-token");
+        assertThrows(OrderRequestException.class, () -> ops.replay(eventId, "wrong"));
+        assertEquals("RETRY_PENDING", ops.replay(eventId, "test-token").get("status"));
+        assertEquals(0, jdbc.queryForObject("SELECT attempt_count FROM outbox_events WHERE event_id=?",
+                Integer.class, UuidBinary.encode(eventId)));
+    }
+
     @Test void invoiceIssuesOnceAfterPaymentAndDownloadRequiresOwner() throws Exception {
         var graph = graph(); UUID id = graph.order().id();
         repository.saveGraph(graph, history(graph, UuidV7.generate()), event(graph, UuidV7.generate(), "{}"), null);

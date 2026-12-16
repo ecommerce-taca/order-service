@@ -41,10 +41,19 @@ public class OrderOutboxPublisher {
 
     @Scheduled(fixedDelayString = "${order.phase3.poll-ms:5000}")
     public void publish() {
-        for (Event event : jdbc.query("SELECT event_id,aggregate_type,aggregate_id,event_type,schema_version,payload,occurred_at FROM outbox_events WHERE published_at IS NULL AND dlq_at IS NULL ORDER BY occurred_at LIMIT 50",
+        for (Event event : jdbc.query("SELECT event_id,aggregate_type,aggregate_id,event_type,schema_version,payload,occurred_at FROM outbox_events WHERE published_at IS NULL AND dlq_at IS NULL "
+                        + "AND (next_attempt_at IS NULL OR next_attempt_at<=NOW(6)) "
+                        + "AND (claim_until IS NULL OR claim_until<NOW(6)) ORDER BY occurred_at LIMIT 50",
                 (rs, n) -> new Event(UuidBinary.decode(rs.getBytes(1)), rs.getString(2),
                         UuidBinary.decode(rs.getBytes(3)), rs.getString(4), rs.getInt(5),
                         rs.getString(6), rs.getTimestamp(7).toInstant()))) {
+            UUID claim = UUID.randomUUID();
+            int claimed = jdbc.update("UPDATE outbox_events SET claim_token=?,claim_until=DATE_ADD(NOW(6), INTERVAL 30 SECOND) "
+                            + "WHERE event_id=? AND published_at IS NULL AND dlq_at IS NULL "
+                            + "AND (next_attempt_at IS NULL OR next_attempt_at<=NOW(6)) "
+                            + "AND (claim_until IS NULL OR claim_until<NOW(6))",
+                    UuidBinary.encode(claim), UuidBinary.encode(event.id()));
+            if (claimed == 0) continue;
             try {
                 String envelope = encodeEnvelope(json, event.id(), event.aggregateType(), event.aggregateId(),
                         event.type(), event.version(), event.payload(), event.occurredAt());
@@ -54,11 +63,15 @@ public class OrderOutboxPublisher {
                 record.headers().add("event_type", event.type().getBytes(StandardCharsets.UTF_8));
                 record.headers().add("schema_version", Integer.toString(event.version()).getBytes(StandardCharsets.UTF_8));
                 kafka.send(record).get(5, TimeUnit.SECONDS);
-                jdbc.update("UPDATE outbox_events SET published_at=NOW(6),last_error=NULL WHERE event_id=? AND published_at IS NULL",
-                        UuidBinary.encode(event.id()));
+                jdbc.update("UPDATE outbox_events SET published_at=NOW(6),last_error=NULL,claim_token=NULL,claim_until=NULL "
+                                + "WHERE event_id=? AND claim_token=? AND published_at IS NULL",
+                        UuidBinary.encode(event.id()), UuidBinary.encode(claim));
             } catch (Exception ex) {
-                jdbc.update("UPDATE outbox_events SET attempt_count=attempt_count+1,last_error='PUBLISH_FAILED' WHERE event_id=? AND published_at IS NULL",
-                        UuidBinary.encode(event.id()));
+                jdbc.update("UPDATE outbox_events SET attempt_count=attempt_count+1,last_error='PUBLISH_FAILED',"
+                                + "dlq_at=IF(attempt_count>=10,NOW(6),NULL),"
+                                + "next_attempt_at=DATE_ADD(NOW(6),INTERVAL LEAST(300,POW(2,LEAST(attempt_count,8))) SECOND),"
+                                + "claim_token=NULL,claim_until=NULL WHERE event_id=? AND claim_token=? AND published_at IS NULL",
+                        UuidBinary.encode(event.id()), UuidBinary.encode(claim));
             }
         }
     }
