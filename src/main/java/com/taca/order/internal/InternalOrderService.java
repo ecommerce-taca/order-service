@@ -115,7 +115,9 @@ public class InternalOrderService {
                         number(voucher, "discount_amount")));
             }
             var invoice = new Invoice(UuidV7.generate(), orderId, null, Invoice.Status.PENDING,
-                    amounts.grandTotal(), "{}", null, null);
+                    amounts.grandTotal(), json.writeValueAsString(Map.of("tax_total", amounts.tax(),
+                            "items", items.stream().map(item -> Map.of("sku_id", item.skuId().toString(),
+                                    "tax_rate_bps", item.taxRateBps(), "tax_amount", item.taxAmount())).toList())), null, null);
             OrderAggregate graph;
             try { graph = new OrderAggregate(snapshot, items, vouchers, invoice); }
             catch (IllegalArgumentException ex) { throw invalid(ex.getMessage()); }
@@ -128,11 +130,14 @@ public class InternalOrderService {
                     ? new InventoryCommitIntent(orderId, reservationId, "commit-" + orderId, expires) : null;
             orders.saveGraph(graph, history, event, intent);
             // Reservation is a cross-service reference; Order owns no FK to Inventory.
-            jdbc.update("UPDATE orders SET reservation_id=? WHERE id=?", UuidBinary.encode(reservationId), UuidBinary.encode(orderId));
+            jdbc.update("UPDATE orders SET reservation_id=?,reservation_expires_at=? WHERE id=?",
+                    UuidBinary.encode(reservationId), Timestamp.from(expires), UuidBinary.encode(orderId));
             summary.add(Map.of("order_id", orderId.toString(), "order_number", orderNumber,
                     "shop_id", shopId.toString(), "status", status.name(),
                     "reservation_id", reservationId.toString(), "payment_status", payment.name()));
         }
+        jdbc.update("INSERT INTO payment_create_intents (checkout_group_id,idempotency_key,status,created_at,updated_at) VALUES (?,?,'PENDING',?,?)",
+                UuidBinary.encode(groupId), "payment-" + groupId, Timestamp.from(now), Timestamp.from(now));
         Map<String, Object> data = new LinkedHashMap<>();
         data.put("checkout_group_id", groupId.toString());
         data.put("orders", summary);
@@ -151,8 +156,19 @@ public class InternalOrderService {
                 (rs, n) -> Map.of("order_id", UuidBinary.decode(rs.getBytes("id")).toString(),
                         "order_number", rs.getString("order_number"), "status", rs.getString("status"),
                         "payment_status", rs.getString("payment_status")), UuidBinary.encode(groupId));
-        return Map.of("data", Map.of("checkout_group_id", groupId.toString(), "orders", found),
-                "meta", Map.of("request_id", requestId()));
+        Map<String, Object> data = new LinkedHashMap<>();
+        data.put("checkout_group_id", groupId.toString());
+        data.put("orders", found);
+        if (!found.isEmpty()) {
+            jdbc.query("SELECT payment_id,payment_url FROM payment_create_intents WHERE checkout_group_id=? AND status='CREATED'",
+                    rs -> {
+                        if (rs.getBytes("payment_id") != null && rs.getString("payment_url") != null)
+                            data.put("payment_next_action", Map.of("type", "VNPAY_QR",
+                                    "payment_id", UuidBinary.decode(rs.getBytes("payment_id")).toString(),
+                                    "payment_url", rs.getString("payment_url")));
+                    }, UuidBinary.encode(groupId));
+        }
+        return Map.of("data", data, "meta", Map.of("request_id", requestId()));
     }
 
     private static String requestId() {

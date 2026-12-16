@@ -17,7 +17,7 @@ public class ApiExceptionHandler {
         String traceId = MDC.get("trace_id");
         return ResponseEntity.status(exception.status()).body(Map.of("error", Map.of(
                 "code", exception.code(), "message", exception.getMessage(),
-                "details", Map.of(), "trace_id", traceId == null ? requestId : traceId)));
+                "details", exception.details(), "trace_id", traceId == null ? requestId : traceId)));
     }
 
     @ExceptionHandler({IllegalArgumentException.class, ArithmeticException.class})
