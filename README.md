@@ -27,8 +27,18 @@ Flyway V004–V006 add Payment create, Inventory release, refund and COD void in
 
 COD is confirmed only after Inventory reports COMMITTED. VNPAY is confirmed only after Payment SUCCESS and Inventory COMMITTED. A stock failure cancels the whole checkout group before fulfillment, releases its reservations, schedules one full refund if VNPAY already captured, or voids its COD Payment. Refund stays `REQUESTED` until Finance verifies the provider outcome. Payment's separate `app.payment.expiry.enabled` flag starts its expiry job. A signed late success after expiry is captured and compensated by Order. Run `mvn clean verify` with Docker to exercise MySQL 8.4, Kafka 3.8 and HTTP contract tests. See ignored `report/phase-3.md` for the file-by-file explanation.
 
+## Seller fulfillment and export
+
+Start local export storage with `docker compose up -d minio` alongside MySQL and Kafka. MinIO listens on `localhost:9000` (console `9001`). Set `ORDER_MINIO_ACCESS_KEY`, `ORDER_MINIO_SECRET_KEY`, `ORDER_MINIO_ENDPOINT` and `ORDER_EXPORT_BUCKET` in `.env`; `.env.example` shows local-only values. Export creates the bucket on demand, stores CSV/XLSX, and returns a presigned GET URL valid for `ORDER_EXPORT_URL_TTL_SECONDS` (default 1800). Browsers must be able to reach the configured endpoint.
+
+Seller ACCEPT transitions `CONFIRMED` to `PROCESSING`; bulk ACCEPT processes up to 100 orders independently and replays a stored result under the same key/body. Carrier quotes and SHIP require configured Auth User/Shipment URLs and internal tokens. SHIP stores the exact Shipment request and key before calling Shipment. A `202` or timeout returns `PENDING_RECONCILIATION` while Order remains `PROCESSING`; the scheduled worker replays the same request. Only confirmed Shipment create with tracking or a Shipment event moves Order to `SHIPPED`. `shipment.delivered` moves it to `DELIVERED`. See `report/phase-6.md` locally for the detailed file-by-file report.
+
 ## Continuous integration
 
 GitHub Actions runs `mvn --batch-mode --no-transfer-progress verify` on pull requests, pushes to `main` or `develop`, and manual dispatch. The Ubuntu runner has Docker for Testcontainers; tests start disposable MySQL and Kafka containers. No local `.env`, shared Compose stack, or repository secrets are required for the test job.
 
 JUnit tests named `*Test` run with Surefire; integration tests named `*IT` run with Failsafe during `verify`. Keep external dependency tests self-contained with Testcontainers or test doubles, and add new Testcontainers modules to `pom.xml` when needed. Test reports are uploaded if CI fails. Run the same gate locally with `mvn verify` while Docker is available.
+
+## Invoice issuance
+
+Set `ORDER_INVOICE_ENABLED=true` after configuring `ORDER_INVOICE_MINIO_ENDPOINT`, access key, secret key, bucket and `ORDER_INVOICE_PUBLIC_BASE_URL`. The public base URL must be the Gateway origin reachable by buyers. Enable `ORDER_PHASE3_ENABLED=true` for the outbox publisher. The worker issues invoices after payment succeeds and the order is confirmed. It stores private PDF objects in MinIO and publishes `invoice.issued` through the outbox to `INVOICE_EVENTS_TOPIC`. Buyers download through `/orders/{orderId}/invoice/pdf` after Gateway authentication.

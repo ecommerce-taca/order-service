@@ -39,6 +39,12 @@ import java.util.Map;
 @SpringBootTest(properties = {"server.port=0", "spring.config.import=", "order.security.internal-token=test-token"})
 class OrderRepositoryIntegrationTest {
     @Container static final MySQLContainer MYSQL = new MySQLContainer("mysql:8.4");
+    @Container static final org.testcontainers.containers.GenericContainer<?> MINIO =
+            new org.testcontainers.containers.GenericContainer<>("public.ecr.aws/y9w4h2u9/minio:RELEASE.2025-09-07T16-13-09Z")
+                    .withExposedPorts(9000).withEnv("MINIO_ROOT_USER", "order_minio")
+                    .withEnv("MINIO_ROOT_PASSWORD", "order_minio_local_dev")
+                    .withCommand("server", "/data")
+                    .waitingFor(org.testcontainers.containers.wait.strategy.Wait.forHttp("/minio/health/ready").forPort(9000));
 
     @DynamicPropertySource
     static void database(DynamicPropertyRegistry registry) {
@@ -58,6 +64,82 @@ class OrderRepositoryIntegrationTest {
     @Autowired TransactionTemplate transactionTemplate;
     @Autowired OrderCompensation compensation;
     @Autowired com.taca.order.cancel.OrderCancellationService cancellationService;
+    @Autowired com.taca.order.fulfillment.BulkAcceptService bulkAcceptService;
+
+    @Test void invoiceIssuesOnceAfterPaymentAndDownloadRequiresOwner() throws Exception {
+        var graph = graph(); UUID id = graph.order().id();
+        repository.saveGraph(graph, history(graph, UuidV7.generate()), event(graph, UuidV7.generate(), "{}"), null);
+        var invoices = new com.taca.order.invoice.InvoiceService(jdbc, transactionTemplate, json,
+                "http://" + MINIO.getHost() + ":" + MINIO.getMappedPort(9000),
+                "order_minio", "order_minio_local_dev", "order-invoices-test", "http://localhost:8080");
+        invoices.issue(id);
+        assertEquals("PENDING", jdbc.queryForObject("SELECT status FROM invoices WHERE order_id=?", String.class, UuidBinary.encode(id)));
+        jdbc.update("UPDATE orders SET status='CONFIRMED',payment_status='SUCCESS' WHERE id=?", UuidBinary.encode(id));
+        invoices.issue(id); invoices.issue(id);
+        assertEquals("ISSUED", jdbc.queryForObject("SELECT status FROM invoices WHERE order_id=?", String.class, UuidBinary.encode(id)));
+        assertEquals(1, jdbc.queryForObject("SELECT COUNT(*) FROM outbox_events WHERE event_type='invoice.issued' AND aggregate_id="
+                + "(SELECT id FROM invoices WHERE order_id=?)", Integer.class, UuidBinary.encode(id)));
+        assertTrue(new String(invoices.download(id, graph.order().buyerUserId()), java.nio.charset.StandardCharsets.US_ASCII).startsWith("%PDF-"));
+        assertThrows(OrderRequestException.class, () -> invoices.download(id, UUID.randomUUID()));
+        var controller = new com.taca.order.invoice.InvoiceDownloadController(invoices);
+        assertEquals(org.springframework.http.MediaType.APPLICATION_PDF,
+                controller.download(id, graph.order().buyerUserId().toString()).getHeaders().getContentType());
+        assertThrows(OrderRequestException.class, () -> controller.download(id, UUID.randomUUID().toString()));
+    }
+
+    @Test void acceptBulkReplaysAndKeepsPerOrderResults() {
+        var first = graph(); var second = graph();
+        repository.saveGraph(first, history(first, UuidV7.generate()), event(first, UuidV7.generate(), "{}"), null);
+        repository.saveGraph(second, history(second, UuidV7.generate()), event(second, UuidV7.generate(), "{}"), null);
+        jdbc.update("UPDATE orders SET status='CONFIRMED' WHERE id=?", UuidBinary.encode(first.order().id()));
+        UUID actor = UUID.randomUUID(), missing = UUID.randomUUID();
+        List<UUID> ids = List.of(first.order().id(), second.order().id(), missing);
+        String result = bulkAcceptService.accept(actor, List.of(first.order().shopId()), "bulk-" + first.order().id(), ids);
+        assertEquals("PROCESSING", repository.findById(first.order().id()).orElseThrow().status().name());
+        assertEquals("PENDING_PAYMENT", repository.findById(second.order().id()).orElseThrow().status().name());
+        assertEquals(1, json.readTree(result).path("meta").path("succeeded_count").asInt());
+        assertEquals(2, json.readTree(result).path("meta").path("failed_count").asInt());
+        assertEquals(result, bulkAcceptService.accept(actor, List.of(first.order().shopId()), "bulk-" + first.order().id(), ids));
+        assertThrows(OrderRequestException.class, () -> bulkAcceptService.accept(actor,
+                List.of(first.order().shopId()), "bulk-" + first.order().id(), List.of(first.order().id())));
+    }
+
+    @Test void ship202KeepsProcessingThenReplayConfirmsAndDeliveryUsesEvent() {
+        var graph = graph(); UUID id = graph.order().id(), shipment = UUID.randomUUID();
+        repository.saveGraph(graph, history(graph, UuidV7.generate()), event(graph, UuidV7.generate(), "{}"), null);
+        jdbc.update("UPDATE orders SET status='CONFIRMED' WHERE id=?", UuidBinary.encode(id));
+        var shipping = org.mockito.Mockito.mock(com.taca.order.fulfillment.ShippingClient.class);
+        org.mockito.Mockito.when(shipping.pickup(graph.order().shopId())).thenReturn(json.readTree("{}"));
+        org.mockito.Mockito.when(shipping.fromAddress(org.mockito.ArgumentMatchers.any())).thenReturn(Map.of("contact_name", "Shop"));
+        org.mockito.Mockito.when(shipping.toAddress(org.mockito.ArgumentMatchers.any())).thenReturn(Map.of("contact_name", "Buyer"));
+        org.mockito.Mockito.when(shipping.create(org.mockito.ArgumentMatchers.anyString(), org.mockito.ArgumentMatchers.anyString()))
+                .thenReturn(new com.taca.order.fulfillment.ShippingClient.Result(202,
+                        json.readTree("{\"status\":\"PENDING_RECONCILIATION\"}"), ""))
+                .thenReturn(new com.taca.order.fulfillment.ShippingClient.Result(201,
+                        json.readTree("{\"shipment_id\":\"shp-" + shipment + "\",\"order_id\":\"" + id
+                                + "\",\"carrier\":\"MOCK\",\"tracking_code\":\"TRACK123\",\"status\":\"CREATED\"}"), ""));
+        var fulfillment = new com.taca.order.fulfillment.FulfillmentService(repository, jdbc, shipping, transactionTemplate, json);
+        fulfillment.accept(id, List.of(graph.order().shopId()), 0);
+        assertEquals(202, fulfillment.ship(id, List.of(graph.order().shopId()), 1, "MOCK", "ship-" + id).httpStatus());
+        assertEquals(OrderStatus.PROCESSING, repository.findById(id).orElseThrow().status());
+        var confirmed = fulfillment.ship(id, List.of(graph.order().shopId()), 1, "MOCK", "ship-" + id);
+        assertEquals(200, confirmed.httpStatus());
+        assertEquals("shp-" + shipment, ((Map<?, ?>) confirmed.data().get("shipment")).get("shipment_id"));
+        assertEquals(OrderStatus.SHIPPED, repository.findById(id).orElseThrow().status());
+        org.mockito.Mockito.verify(shipping, org.mockito.Mockito.times(2)).create(
+                org.mockito.ArgumentMatchers.eq("ship-" + id), org.mockito.ArgumentMatchers.anyString());
+        var event = new org.apache.kafka.clients.consumer.ConsumerRecord<String, String>("shipment.events.v1", 0, 0,
+                id.toString(), json.writeValueAsString(Map.of("event_id", UUID.randomUUID().toString(),
+                        "event_type", "shipment.delivered", "payload", Map.of("order_id", id.toString(),
+                                "shipment_id", "shp-" + shipment, "carrier", "MOCK", "tracking_code", "TRACK123",
+                                "status", "DELIVERED", "delivered_at", "2026-12-15T00:00:00Z"))));
+        var shipmentEvents = new com.taca.order.fulfillment.ShipmentEventConsumer(jdbc, repository, json);
+        transactionTemplate.executeWithoutResult(s -> shipmentEvents.receive(event));
+        transactionTemplate.executeWithoutResult(s -> shipmentEvents.receive(event));
+        assertEquals(OrderStatus.DELIVERED, repository.findById(id).orElseThrow().status());
+        assertEquals(1, jdbc.queryForObject("SELECT COUNT(*) FROM outbox_events WHERE aggregate_id=? AND event_type='order.delivered'",
+                Integer.class, UuidBinary.encode(id)));
+    }
 
     @Test void failedCommitRetriesSameKeyAndConfirmsAfterDependencyRecovers() {
         UUID group = UuidV7.generate(), order = UuidV7.generate();
