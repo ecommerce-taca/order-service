@@ -42,3 +42,7 @@ JUnit tests named `*Test` run with Surefire; integration tests named `*IT` run w
 ## Invoice issuance
 
 Set `ORDER_INVOICE_ENABLED=true` after configuring `ORDER_INVOICE_MINIO_ENDPOINT`, access key, secret key, bucket and `ORDER_INVOICE_PUBLIC_BASE_URL`. The public base URL must be the Gateway origin reachable by buyers. Enable `ORDER_PHASE3_ENABLED=true` for the outbox publisher. The worker issues invoices after payment succeeds and the order is confirmed. It stores private PDF objects in MinIO and publishes `invoice.issued` through the outbox to `INVOICE_EVENTS_TOPIC`. Buyers download through `/orders/{orderId}/invoice/pdf` after Gateway authentication.
+
+## Release operations
+
+Outbox publishing uses a MySQL claim and bounded retry. After 10 failures an event enters DLQ. Set a separate `ORDER_OPS_TOKEN` and replay an investigated event with `POST /internal/ops/outbox/{eventId}/replay` from the private network. Monitor `order_outbox_pending` and `order_outbox_dlq` at `/actuator/prometheus`; restrict that endpoint to the monitoring network. See [release runbook](docs/runbooks/order-release.md) for canary, reconciliation and rollback.

@@ -33,7 +33,7 @@ management:
   endpoints:
     web:
       exposure:
-        include: health
+        include: health,metrics,prometheus
   endpoint:
     health:
       show-details: never
@@ -54,6 +54,7 @@ order:
     max-rows: ${ORDER_EXPORT_MAX_ROWS:10000}
   security:
     internal-token: ${ORDER_INTERNAL_TOKEN:}
+    ops-token: ${ORDER_OPS_TOKEN:}
   integrations:
     auth-user-token: ${AUTH_USER_INTERNAL_TOKEN:}
     auth-user-base-url: ${AUTH_USER_SERVICE_BASE_URL:http://localhost:8081}
