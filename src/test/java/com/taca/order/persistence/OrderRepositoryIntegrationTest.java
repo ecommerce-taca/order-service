@@ -484,6 +484,27 @@ class OrderRepositoryIntegrationTest {
                 && ((List<?>) data.get("orders")).isEmpty());
     }
 
+    @Test void checkoutAbortFencesLateCreatesAndPreservesCreatedOrders() {
+        UUID aborted = UuidV7.generate();
+        String late = request(aborted, List.of(child(UuidV7.generate(), "COD")), "COD");
+        assertEquals("ABORTED", ((Map<?, ?>) internalService.abortCreation(aborted).get("data")).get("status"));
+        assertThrows(OrderRequestException.class, () -> internalService.create(aborted.toString(), late));
+        assertEquals(0, count("orders", "checkout_group_id", aborted));
+        UUID created = UuidV7.generate();
+        internalService.create(created.toString(), request(created, List.of(child(UuidV7.generate(), "COD")), "COD"));
+        assertEquals("CREATED", ((Map<?, ?>) internalService.abortCreation(created).get("data")).get("status"));
+        assertEquals(1, count("orders", "checkout_group_id", created));
+    }
+
+    @Test void checkoutAcceptsTwoLevelBuyerAddress() {
+        UUID group = UuidV7.generate();
+        String body = request(group, List.of(child(UuidV7.generate(), "COD")), "COD")
+                .replace("\"district\":\"District\"", "\"district\":null");
+        assertTrue(body.contains("\"district\":null"));
+        internalService.create(group.toString(), body);
+        assertEquals(1, count("orders", "checkout_group_id", group));
+    }
+
     private static final UUID TEST_BUYER = UuidV7.generate();
 
     private String request(UUID group, List<Map<String, Object>> children, String method) {
@@ -666,7 +687,7 @@ class OrderRepositoryIntegrationTest {
         org.mockito.Mockito.when(checkout.recalculate(org.mockito.ArgumentMatchers.eq(graph.order().checkoutGroupId()),
                 org.mockito.ArgumentMatchers.eq("cancel-" + id), org.mockito.ArgumentMatchers.anyString()))
                 .thenReturn(json.readTree("{\"checkout_group_id\":\"" + graph.order().checkoutGroupId() + "\",\"orders\":[]}"));
-        new com.taca.order.cancel.VoucherRecalcWorker(jdbc, checkout, transactionTemplate).process();
+        new com.taca.order.cancel.VoucherRecalcWorker(jdbc, checkout, transactionTemplate, json).process();
         assertEquals("DONE", jdbc.queryForObject("SELECT status FROM voucher_recalc_requests WHERE order_id=?",
                 String.class, UuidBinary.encode(id)));
         mockMvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.patch(path)

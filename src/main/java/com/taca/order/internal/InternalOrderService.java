@@ -47,6 +47,9 @@ public class InternalOrderService {
         if (root == null || !root.isObject()) throw invalid("Body phải là object");
         UUID groupId = uuid7(root, "checkout_group_id");
         if (!groupId.toString().equals(key)) throw invalid("Idempotency-Key phải bằng checkout_group_id");
+        String fence = lockCreationFence(groupId);
+        if ("ABORTED".equals(fence)) throw new OrderRequestException("ORDER_CHECKOUT_ABORTED",
+                HttpStatus.CONFLICT, "Checkout group đã đóng tạo đơn");
         UUID buyerId = uuid(root.path("buyer"), "user_id");
         String hash = sha256(canonical(root));
         Instant now = Instant.now();
@@ -69,7 +72,10 @@ public class InternalOrderService {
         String buyerEmail = required(root.path("buyer"), "email");
         JsonNode address = root.path("address_snapshot");
         if (!address.isObject()) throw invalid("address_snapshot không hợp lệ");
-        for (String field : List.of("recipient_name", "phone", "line1", "ward", "district", "province")) required(address, field);
+        for (String field : List.of("recipient_name", "phone", "line1", "ward", "province")) required(address, field);
+        // Current Auth User addresses use province/ward; legacy district is nullable.
+        if (address.hasNonNull("district") && !address.path("district").isTextual())
+            throw invalid("district phải là string hoặc null");
         Instant expires = instant(root, "reservation_expires_at");
         if (!expires.isAfter(now)) throw invalid("Reservation đã hết hạn");
         JsonNode children = root.path("orders");
@@ -146,8 +152,31 @@ public class InternalOrderService {
         String response = json.writeValueAsString(Map.of("data", data, "meta", Map.of("request_id", requestId())));
         jdbc.update("UPDATE idempotency_keys SET response_snapshot=?,status='COMPLETED' WHERE operation=? AND `key`=?",
                 response, OPERATION, key);
+        jdbc.update("UPDATE checkout_creation_fences SET state='CREATED',updated_at=NOW(6) WHERE checkout_group_id=?",
+                UuidBinary.encode(groupId));
         return jdbc.queryForObject("SELECT response_snapshot FROM idempotency_keys WHERE operation=? AND `key`=?",
                 String.class, OPERATION, key);
+    }
+
+    private String lockCreationFence(UUID groupId) {
+        byte[] id = UuidBinary.encode(groupId);
+        jdbc.update("INSERT INTO checkout_creation_fences (checkout_group_id,state,updated_at) VALUES (?,'OPEN',NOW(6)) "
+                + "ON DUPLICATE KEY UPDATE checkout_group_id=checkout_group_id", id);
+        return jdbc.queryForObject("SELECT state FROM checkout_creation_fences WHERE checkout_group_id=? FOR UPDATE",
+                String.class, id);
+    }
+
+    @Transactional
+    public Map<String, Object> abortCreation(UUID groupId) {
+        UuidV7.require(groupId, "checkout_group_id");
+        String state = lockCreationFence(groupId);
+        Long count = jdbc.queryForObject("SELECT COUNT(*) FROM orders WHERE checkout_group_id=?",
+                Long.class, UuidBinary.encode(groupId));
+        String result = "CREATED".equals(state) || (count != null && count > 0) ? "CREATED" : "ABORTED";
+        jdbc.update("UPDATE checkout_creation_fences SET state=?,updated_at=NOW(6) WHERE checkout_group_id=?",
+                result, UuidBinary.encode(groupId));
+        return Map.of("data", Map.of("checkout_group_id", groupId.toString(), "status", result),
+                "meta", Map.of("request_id", requestId()));
     }
 
     public Map<String, Object> findGroup(UUID groupId) {
