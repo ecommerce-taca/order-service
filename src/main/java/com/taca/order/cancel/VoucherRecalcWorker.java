@@ -2,12 +2,15 @@ package com.taca.order.cancel;
 
 import com.taca.order.persistence.UuidBinary;
 import java.util.UUID;
+import java.util.HashSet;
+import java.util.Set;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
 import org.springframework.transaction.support.TransactionTemplate;
 import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
 
 @Component
 @ConditionalOnProperty(name = "order.phase3.enabled", havingValue = "true")
@@ -15,8 +18,9 @@ public class VoucherRecalcWorker {
     private final JdbcTemplate jdbc;
     private final CheckoutRecalcClient checkout;
     private final TransactionTemplate tx;
-    public VoucherRecalcWorker(JdbcTemplate jdbc, CheckoutRecalcClient checkout, TransactionTemplate tx) {
-        this.jdbc = jdbc; this.checkout = checkout; this.tx = tx;
+    private final ObjectMapper json;
+    public VoucherRecalcWorker(JdbcTemplate jdbc, CheckoutRecalcClient checkout, TransactionTemplate tx, ObjectMapper json) {
+        this.jdbc = jdbc; this.checkout = checkout; this.tx = tx; this.json = json;
     }
     @Scheduled(fixedDelayString = "${order.phase3.poll-ms:5000}")
     public void process() {
@@ -46,6 +50,22 @@ public class VoucherRecalcWorker {
         var state = jdbc.query("SELECT status FROM voucher_recalc_requests WHERE order_id=? FOR UPDATE",
                 (rs, row) -> rs.getString(1), UuidBinary.encode(requestOrderId));
         if (state.isEmpty() || !"PENDING".equals(state.getFirst())) return;
+        // A later cancellation can overtake an earlier request. Only supersede
+        // when another durable request covers every currently cancelled order.
+        Set<String> cancelled = new HashSet<>(jdbc.query(
+                "SELECT id FROM orders WHERE checkout_group_id=? AND status='CANCELLED' FOR UPDATE",
+                (rs, row) -> UuidBinary.decode(rs.getBytes(1)).toString(), UuidBinary.encode(groupId)));
+        var requests = jdbc.query("SELECT order_id,request_snapshot FROM voucher_recalc_requests WHERE checkout_group_id=?",
+                (rs, row) -> new Request(UuidBinary.decode(rs.getBytes(1)), rs.getString(2)), UuidBinary.encode(groupId));
+        boolean currentCovers = requests.stream().filter(r -> r.id().equals(requestOrderId))
+                .anyMatch(r -> covers(r.body(), cancelled));
+        boolean newerCovers = requests.stream().filter(r -> !r.id().equals(requestOrderId))
+                .anyMatch(r -> covers(r.body(), cancelled));
+        if (!currentCovers && newerCovers) {
+            jdbc.update("UPDATE voucher_recalc_requests SET status='DONE',response_snapshot=?,updated_at=NOW(6) WHERE order_id=?",
+                    "{\"superseded\":true}", UuidBinary.encode(requestOrderId));
+            return;
+        }
         var remaining = jdbc.query("SELECT id,grand_total,subtotal,shop_discount,platform_discount,shipping_fee,freeship_discount,discount,tax "
                         + "FROM orders WHERE checkout_group_id=? AND status<>'CANCELLED' FOR UPDATE",
                 (rs, row) -> new Remaining(UuidBinary.decode(rs.getBytes(1)), rs.getLong(2), rs.getLong(3),
@@ -77,6 +97,15 @@ public class VoucherRecalcWorker {
         jdbc.update("UPDATE voucher_recalc_requests SET status='DONE',response_snapshot=?,updated_at=NOW(6) "
                         + "WHERE order_id=? AND status='PENDING'", result.toString(), UuidBinary.encode(requestOrderId));
     }
+    private boolean covers(String body, Set<String> cancelled) {
+        if (body == null) return false;
+        try {
+            Set<String> ids = new HashSet<>();
+            json.readTree(body).path("cancelled_order_ids").forEach(id -> ids.add(id.asText()));
+            return ids.containsAll(cancelled);
+        } catch (RuntimeException ex) { return false; }
+    }
+    private record Request(UUID id, String body) { }
     private record Remaining(UUID id, long total, long subtotal, long shopDiscount, long platformDiscount,
                              long shippingFee, long freeshipDiscount, long discount, long tax) { }
     private record Intent(UUID groupId, String key, String body) { }

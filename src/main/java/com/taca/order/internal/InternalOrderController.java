@@ -10,6 +10,7 @@ import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PostMapping;
+import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestHeader;
 import org.springframework.web.bind.annotation.RequestMapping;
@@ -43,6 +44,16 @@ public class InternalOrderController {
                                          @RequestParam("checkout_group_id") String groupId) {
         authorize(supplied);
         try { return service.findGroup(UUID.fromString(groupId)); }
+        catch (IllegalArgumentException ex) {
+            throw new OrderRequestException("ORDER_INVALID_INPUT", HttpStatus.BAD_REQUEST, "checkout_group_id phải là UUIDv7");
+        }
+    }
+
+    @PostMapping("/checkout-groups/{groupId}/abort")
+    public Map<String, Object> abort(@RequestHeader(value = "X-Internal-Service-Token", required = false) String supplied,
+            @PathVariable UUID groupId) {
+        authorize(supplied);
+        try { return service.abortCreation(groupId); }
         catch (IllegalArgumentException ex) {
             throw new OrderRequestException("ORDER_INVALID_INPUT", HttpStatus.BAD_REQUEST, "checkout_group_id phải là UUIDv7");
         }
