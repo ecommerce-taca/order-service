@@ -41,6 +41,43 @@ public class OrderReadRepository {
                 (rs, row) -> row(rs), args.toArray()).stream().findFirst().orElse(null);
     }
 
+    public List<Map<String, Object>> listAll(String status, String q, int page, int size) {
+        List<Object> args = new java.util.ArrayList<>();
+        String clause = adminWhere(status, q, args);
+        args.add(size);
+        args.add((page - 1) * size);
+        return jdbc.query("SELECT * FROM orders" + clause
+                + " ORDER BY placed_at DESC,id DESC LIMIT ? OFFSET ?", (rs, row) -> row(rs), args.toArray());
+    }
+
+    public long countAll(String status, String q) {
+        List<Object> args = new java.util.ArrayList<>();
+        String clause = adminWhere(status, q, args);
+        Long total = jdbc.queryForObject("SELECT COUNT(*) FROM orders" + clause, Long.class, args.toArray());
+        return total == null ? 0 : total;
+    }
+
+    public Map<String, Object> findById(UUID id) {
+        return jdbc.query("SELECT * FROM orders WHERE id=?", (rs, row) -> row(rs), UuidBinary.encode(id))
+                .stream().findFirst().orElse(null);
+    }
+
+    private static String adminWhere(String status, String q, List<Object> args) {
+        List<String> conditions = new java.util.ArrayList<>();
+        if (status != null) {
+            conditions.add("status=?");
+            args.add(status);
+        }
+        if (q != null && !q.isBlank()) {
+            String like = "%" + q.strip().toLowerCase() + "%";
+            conditions.add("(LOWER(order_number) LIKE ? OR LOWER(shop_name_snapshot) LIKE ? OR LOWER(COALESCE(tracking_code,'')) LIKE ?)");
+            args.add(like);
+            args.add(like);
+            args.add(like);
+        }
+        return conditions.isEmpty() ? "" : " WHERE " + String.join(" AND ", conditions);
+    }
+
     private static String where(String ownerColumn, int count, String status) {
         if (!ownerColumn.equals("buyer_user_id") && !ownerColumn.equals("shop_id")) throw new IllegalArgumentException("Invalid owner column");
         if (count < 1) throw new IllegalArgumentException("Empty scope");

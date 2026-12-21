@@ -36,6 +36,44 @@ public class OrderReadService {
 
     public Map<String, Object> detail(UUID id, String ownerColumn, List<UUID> owners, boolean seller) {
         Map<String, Object> row = owned(id, ownerColumn, owners);
+        return buildDetailResponse(id, row, seller);
+    }
+
+    public Map<String, Object> adminList(String status, String q, int page, int size) {
+        if (page < 1 || size < 1 || size > 100 || page > Integer.MAX_VALUE / size)
+            throw error("ORDER_INVALID_INPUT", HttpStatus.BAD_REQUEST, "page/size không hợp lệ");
+        String filter = status(status);
+        String query = (q == null || q.isBlank()) ? null : q.strip();
+        long total = repository.countAll(filter, query);
+        List<Map<String, Object>> data = repository.listAll(filter, query, page, size).stream()
+                .map(row -> {
+                    Map<String, Object> m = summary(row, true);
+                    m.put("shop_id", row.get("shop_id"));
+                    m.put("shop_name", row.get("shop_name_snapshot"));
+                    m.put("buyer_user_id", row.get("buyer_user_id"));
+                    Map<String, Object> shipment = new LinkedHashMap<>();
+                    shipment.put("status", row.get("shipment_status") == null ? "NOT_CREATED" : row.get("shipment_status"));
+                    shipment.put("carrier", row.get("carrier"));
+                    shipment.put("tracking_code", row.get("tracking_code"));
+                    m.put("shipment", shipment);
+                    return m;
+                }).toList();
+        return Map.of("data", data, "meta", Map.of("request_id", requestId(), "page", page, "size", size,
+                "total", total, "total_pages", total == 0 ? 1 : (total + size - 1) / size));
+    }
+
+    public Map<String, Object> adminDetail(UUID id) {
+        Map<String, Object> row = repository.findById(id);
+        if (row == null) throw error("ORDER_NOT_FOUND", HttpStatus.NOT_FOUND, "Không tìm thấy đơn hàng");
+        Map<String, Object> res = buildDetailResponse(id, row, true);
+        @SuppressWarnings("unchecked")
+        Map<String, Object> data = (Map<String, Object>) res.get("data");
+        data.put("buyer_user_id", row.get("buyer_user_id"));
+        data.put("timeline", repository.timeline(id));
+        return res;
+    }
+
+    private Map<String, Object> buildDetailResponse(UUID id, Map<String, Object> row, boolean seller) {
         Map<String, Object> data = new LinkedHashMap<>(summary(row, seller));
         data.put("checkout_group_id", row.get("checkout_group_id")); data.put("version", row.get("version"));
         data.put("shop", Map.of("shop_id", row.get("shop_id"), "shop_name", row.get("shop_name_snapshot")));
