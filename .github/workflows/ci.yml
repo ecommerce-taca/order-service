@@ -34,6 +34,24 @@ jobs:
       - name: Check Docker for Testcontainers
         run: docker info --format '{{.ServerVersion}}'
 
+      - name: Pre-pull MinIO image for Testcontainers
+        run: |
+          IMAGE="public.ecr.aws/y9w4h2u9/minio:RELEASE.2025-09-07T16-13-09Z"
+          for attempt in 1 2 3; do
+            echo "Pull attempt ${attempt}/3: ${IMAGE}"
+            if timeout 180 docker pull "${IMAGE}"; then
+              echo "Successfully pulled ${IMAGE}"
+              exit 0
+            fi
+            if [ "${attempt}" -lt 3 ]; then
+              DELAY=$((attempt * 10))
+              echo "Pull attempt ${attempt} failed; retrying in ${DELAY}s..." >&2
+              sleep "${DELAY}"
+            fi
+          done
+          echo "Failed to pull ${IMAGE} after 3 attempts" >&2
+          exit 1
+
       - name: Run unit and integration tests
         run: mvn --batch-mode --no-transfer-progress verify
 
