@@ -21,8 +21,12 @@ jobs:
     timeout-minutes: 35
     env:
       # Set GitHub repository variable MINIO_IMAGE to the digest-pinned GHCR mirror, e.g.:
-      # ghcr.io/ecommerce-taca/minio@sha256:<manifest-digest>
-      MINIO_IMAGE: ${{ vars.MINIO_IMAGE || 'public.ecr.aws/y9w4h2u9/minio:RELEASE.2025-09-07T16-13-09Z' }}
+      # ghcr.io/ecommerce-taca/minio@sha256:<64-hex-digest>
+      # Once the mirror is verified and MINIO_IMAGE is configured, set MINIO_REQUIRE_GHCR=true
+      # to enforce GHCR and disallow any fallback to public.ecr.aws in CI.
+      MINIO_IMAGE: ${{ vars.MINIO_IMAGE }}
+      MINIO_FALLBACK_IMAGE: public.ecr.aws/y9w4h2u9/minio:RELEASE.2025-09-07T16-13-09Z
+      MINIO_REQUIRE_GHCR: ${{ vars.MINIO_REQUIRE_GHCR || 'false' }}
     steps:
       - name: Check out source
         uses: actions/checkout@v6
@@ -39,6 +43,42 @@ jobs:
       - name: Check Docker for Testcontainers
         run: docker info --format '{{.ServerVersion}}'
 
+      - name: Validate MinIO image reference
+        run: |
+          IMAGE="${MINIO_IMAGE:-}"
+          REQUIRE_GHCR="${MINIO_REQUIRE_GHCR:-false}"
+
+          if [ -z "${IMAGE}" ]; then
+            if [ "${REQUIRE_GHCR}" = "true" ]; then
+              echo "ERROR: MINIO_REQUIRE_GHCR=true requires repository variable MINIO_IMAGE set to ghcr.io/ecommerce-taca/minio@sha256:<64-hex-digest>." >&2
+              exit 1
+            fi
+            echo "::warning::Repository variable MINIO_IMAGE is not set; temporarily using fallback ${MINIO_FALLBACK_IMAGE}. Mirror RELEASE.2025-09-07T16-13-09Z to ghcr.io/ecommerce-taca/minio, set MINIO_IMAGE to its @sha256 digest, and set MINIO_REQUIRE_GHCR=true."
+            echo "MINIO_IMAGE=${MINIO_FALLBACK_IMAGE}" >> "${GITHUB_ENV}"
+            echo "MINIO_EXPECTED_DIGEST=" >> "${GITHUB_ENV}"
+            exit 0
+          fi
+
+          if [ "${REQUIRE_GHCR}" = "true" ]; then
+            case "${IMAGE}" in
+              ghcr.io/ecommerce-taca/minio@sha256:*)
+                ;;
+              *)
+                echo "ERROR: MINIO_REQUIRE_GHCR=true requires MINIO_IMAGE under ghcr.io/ecommerce-taca/minio pinned by @sha256 digest (got: ${IMAGE})." >&2
+                exit 1
+                ;;
+            esac
+          fi
+
+          if ! printf '%s' "${IMAGE}" | grep -Eq '^[^[:space:]]+@sha256:[0-9a-f]{64}$'; then
+            echo "ERROR: MINIO_IMAGE must use an immutable @sha256:<64-hex> digest, not a mutable tag (got: ${IMAGE})." >&2
+            exit 1
+          fi
+
+          DIGEST="${IMAGE##*@}"
+          echo "MINIO_EXPECTED_DIGEST=${DIGEST}" >> "${GITHUB_ENV}"
+          echo "Validated immutable MINIO_IMAGE: ${IMAGE}"
+
       - name: Log in to GHCR mirror (when configured)
         if: startsWith(env.MINIO_IMAGE, 'ghcr.io/')
         env:
@@ -48,10 +88,23 @@ jobs:
       - name: Pre-pull MinIO image for Testcontainers
         run: |
           IMAGE="${MINIO_IMAGE}"
+          EXPECTED_DIGEST="${MINIO_EXPECTED_DIGEST:-}"
+          REPO="${IMAGE%@*}"
+
           for attempt in 1 2 3; do
             echo "Pull attempt ${attempt}/3: ${IMAGE}"
             if timeout 180 docker pull "${IMAGE}"; then
               echo "Successfully pulled ${IMAGE}"
+              if [ -n "${EXPECTED_DIGEST}" ]; then
+                REPO_DIGESTS="$(docker image inspect "${IMAGE}" --format '{{range .RepoDigests}}{{println .}}{{end}}')"
+                if ! printf '%s\n' "${REPO_DIGESTS}" | grep -Fxq "${REPO}@${EXPECTED_DIGEST}"; then
+                  echo "ERROR: Pulled image digest does not match expected ${REPO}@${EXPECTED_DIGEST}" >&2
+                  echo "Actual RepoDigests:" >&2
+                  printf '%s\n' "${REPO_DIGESTS}" >&2
+                  exit 1
+                fi
+                echo "Verified pulled digest matches ${REPO}@${EXPECTED_DIGEST}"
+              fi
               exit 0
             fi
             if [ "${attempt}" -lt 3 ]; then
@@ -63,7 +116,7 @@ jobs:
           echo "Failed to pull ${IMAGE} after 3 attempts" >&2
           case "${IMAGE}" in
             public.ecr.aws/*)
-              echo "Hint: public.ecr.aws enforces anonymous pull/data limits. Mirror RELEASE.2025-09-07T16-13-09Z to ghcr.io/ecommerce-taca/minio and set repository variable MINIO_IMAGE to its @sha256 digest." >&2
+              echo "Hint: public.ecr.aws enforces anonymous pull/data limits. Run mirror-minio.yml (or push from local cache) to ghcr.io/ecommerce-taca/minio, set repository variable MINIO_IMAGE to its @sha256 digest, and set MINIO_REQUIRE_GHCR=true." >&2
               ;;
           esac
           exit 1
