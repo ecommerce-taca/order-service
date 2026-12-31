@@ -24,8 +24,15 @@ import tools.jackson.databind.ObjectMapper;
 
 @Testcontainers
 class OrderExportIntegrationTest {
+    private static final String DEFAULT_MINIO_IMAGE = "public.ecr.aws/y9w4h2u9/minio:RELEASE.2025-09-07T16-13-09Z";
+
+    private static String minioImage() {
+        String configured = System.getenv("MINIO_IMAGE");
+        return configured == null || configured.isBlank() ? DEFAULT_MINIO_IMAGE : configured.trim();
+    }
+
     @Container
-    static final GenericContainer<?> MINIO = new GenericContainer<>("public.ecr.aws/y9w4h2u9/minio:RELEASE.2025-09-07T16-13-09Z")
+    static final GenericContainer<?> MINIO = new GenericContainer<>(minioImage())
             .withExposedPorts(9000).withEnv("MINIO_ROOT_USER", "order_minio")
             .withEnv("MINIO_ROOT_PASSWORD", "order_minio_local_dev")
             .withCommand("server", "/data")

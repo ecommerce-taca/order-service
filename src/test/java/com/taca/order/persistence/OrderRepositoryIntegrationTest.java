@@ -39,8 +39,15 @@ import java.util.Map;
 @SpringBootTest(properties = {"server.port=0", "spring.config.import=", "order.security.internal-token=test-token"})
 class OrderRepositoryIntegrationTest {
     @Container static final MySQLContainer MYSQL = new MySQLContainer("mysql:8.4");
+    private static final String DEFAULT_MINIO_IMAGE = "public.ecr.aws/y9w4h2u9/minio:RELEASE.2025-09-07T16-13-09Z";
+
+    private static String minioImage() {
+        String configured = System.getenv("MINIO_IMAGE");
+        return configured == null || configured.isBlank() ? DEFAULT_MINIO_IMAGE : configured.trim();
+    }
+
     @Container static final org.testcontainers.containers.GenericContainer<?> MINIO =
-            new org.testcontainers.containers.GenericContainer<>("public.ecr.aws/y9w4h2u9/minio:RELEASE.2025-09-07T16-13-09Z")
+            new org.testcontainers.containers.GenericContainer<>(minioImage())
                     .withExposedPorts(9000).withEnv("MINIO_ROOT_USER", "order_minio")
                     .withEnv("MINIO_ROOT_PASSWORD", "order_minio_local_dev")
                     .withCommand("server", "/data")
