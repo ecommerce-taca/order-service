@@ -6,7 +6,9 @@ import com.taca.order.domain.OutboxEvent;
 import com.taca.order.domain.UuidV7;
 import com.taca.order.persistence.OrderRepository;
 import com.taca.order.persistence.UuidBinary;
+import java.sql.Timestamp;
 import java.time.Instant;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
@@ -15,6 +17,7 @@ import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.kafka.annotation.KafkaListener;
 import org.springframework.stereotype.Component;
+import org.springframework.transaction.annotation.Isolation;
 import org.springframework.transaction.annotation.Transactional;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ObjectMapper;
@@ -29,7 +32,7 @@ public class ShipmentEventConsumer {
         this.jdbc = jdbc; this.orders = orders; this.json = json;
     }
     @KafkaListener(topics = "${order.kafka.shipment-events-topic:shipment.events.v1}")
-    @Transactional
+    @Transactional(isolation = Isolation.READ_COMMITTED)
     public void receive(ConsumerRecord<String, String> record) {
         JsonNode root = json.readTree(record.value());
         UUID eventId = UUID.fromString(root.path("event_id").asText());
@@ -40,13 +43,17 @@ public class ShipmentEventConsumer {
         int inserted = jdbc.update("INSERT IGNORE INTO processed_events (event_id,source_topic,processed_at) VALUES (?,?,NOW(6))",
                 UuidBinary.encode(eventId), record.topic());
         if (inserted == 0) return;
+        // Lock order row before reading state/version/shipment mapping to serialize with concurrent updates.
+        var locked = jdbc.query("SELECT shipment_id,shipment_status FROM orders WHERE id=? FOR UPDATE",
+                (rs, n) -> new LockedOrder(rs.getBytes(1), rs.getString(2)), UuidBinary.encode(orderId));
+        if (locked.isEmpty()) throw new IllegalStateException("Unknown shipment order");
         var order = orders.findById(orderId).orElseThrow(() -> new IllegalStateException("Unknown shipment order"));
         if (order.status() == OrderStatus.CANCELLED) return;
         String eventShop = payload.path("shop_id").asText();
         if (!eventShop.isBlank() && !order.shopId().toString().equals(eventShop))
             throw new IllegalStateException("Shipment shop mismatch");
-        var mapped = jdbc.query("SELECT shipment_id FROM orders WHERE id=?", (rs, n) -> rs.getBytes(1), UuidBinary.encode(orderId));
-        byte[] currentShipment = mapped.getFirst();
+        byte[] currentShipment = locked.getFirst().shipmentId();
+        String currentShipmentStatus = locked.getFirst().shipmentStatus();
         if (currentShipment == null && jdbc.queryForObject(
                 "SELECT COUNT(*) FROM shipment_create_intents WHERE order_id=?", Integer.class, UuidBinary.encode(orderId)) == 0)
             throw new IllegalStateException("Shipment without create intent");
@@ -81,10 +88,43 @@ public class ShipmentEventConsumer {
                             json.writeValueAsString(Map.of("order_id", orderId.toString(), "order_code", order.orderNumber(),
                                     "buyer", Map.of("user_id", order.buyerUserId().toString(), "email", order.buyerEmail()),
                                     "items", items, "delivered_at", at.toString())), at));
-            jdbc.update("UPDATE orders SET delivered_at=? WHERE id=?", java.sql.Timestamp.from(at), UuidBinary.encode(orderId));
+            jdbc.update("UPDATE orders SET delivered_at=COALESCE(delivered_at,?) WHERE id=?",
+                    Timestamp.from(at), UuidBinary.encode(orderId));
+        } else if ("shipment.failed".equals(type) && current.status() != OrderStatus.DELIVERED) {
+            Instant at = eventTime(payload, root);
+            Map<String, Object> detail = new LinkedHashMap<>();
+            detail.put("shipment_id", ShipmentIdCodec.format(shipmentId));
+            String reason = payload.path("reason").asText();
+            if (!reason.isBlank()) detail.put("reason", reason);
+            jdbc.update("INSERT INTO order_status_history (id, order_id, type, from_status, to_status, source, detail, occurred_at) "
+                            + "VALUES (?,?,?,?,?,?,?,?)",
+                    UuidBinary.encode(UuidV7.generate()), UuidBinary.encode(orderId),
+                    OrderHistory.Type.DELIVERY_FAILED.name(), current.status().name(), null,
+                    OrderHistory.Source.SHIPMENT.name(), json.writeValueAsString(detail), Timestamp.from(at));
         }
-        if (!state.isBlank()) jdbc.update("UPDATE orders SET shipment_id=?,shipment_status=?,"
-                        + "carrier=COALESCE(NULLIF(?,''),carrier),tracking_code=COALESCE(NULLIF(?,''),tracking_code) WHERE id=?",
-                UuidBinary.encode(shipmentId), state, carrier, tracking, UuidBinary.encode(orderId));
+        String effectiveState = shouldUpdateShipmentStatus(currentShipmentStatus, state) ? state : currentShipmentStatus;
+        if (effectiveState != null && !effectiveState.isBlank()) {
+            jdbc.update("UPDATE orders SET shipment_id=?,shipment_status=?,"
+                            + "carrier=COALESCE(NULLIF(?,''),carrier),tracking_code=COALESCE(NULLIF(?,''),tracking_code) WHERE id=?",
+                    UuidBinary.encode(shipmentId), effectiveState, carrier, tracking, UuidBinary.encode(orderId));
+        }
     }
+
+    private static Instant eventTime(JsonNode payload, JsonNode root) {
+        String value = payload.path("occurred_at").asText();
+        if (value.isBlank()) value = root.path("occurred_at").asText();
+        return value.isBlank() ? Instant.now() : Instant.parse(value);
+    }
+
+    private static boolean shouldUpdateShipmentStatus(String currentStatus, String nextStatus) {
+        if (nextStatus == null || nextStatus.isBlank()) return false;
+        if (currentStatus == null || currentStatus.isBlank()) return true;
+        if ("DELIVERED".equals(currentStatus)) return false;
+        if ("PENDING_RECONCILIATION".equals(nextStatus) && !"PENDING_RECONCILIATION".equals(currentStatus)) return false;
+        if ("CREATED".equals(nextStatus) && !"PENDING_RECONCILIATION".equals(currentStatus) && !"CREATED".equals(currentStatus)) return false;
+        if ("PICKED_UP".equals(nextStatus) && List.of("IN_TRANSIT", "FAILED", "CANCELLED").contains(currentStatus)) return false;
+        return true;
+    }
+
+    private record LockedOrder(byte[] shipmentId, String shipmentStatus) { }
 }
