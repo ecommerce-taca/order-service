@@ -135,6 +135,8 @@ public class FulfillmentService {
         if (tracking.isBlank() || !id.toString().equals(data.path("order_id").asText()))
             throw error("ORDER_DEPENDENCY_UNAVAILABLE", HttpStatus.SERVICE_UNAVAILABLE, "Shipment result thiếu tracking");
         tx.executeWithoutResult(s -> {
+            jdbc.query("SELECT id FROM orders WHERE id=? FOR UPDATE",
+                    (rs, n) -> UuidBinary.decode(rs.getBytes(1)), UuidBinary.encode(id));
             OrderSnapshot current = orders.findById(id).orElseThrow();
             if (current.status() == OrderStatus.SHIPPED || current.status() == OrderStatus.DELIVERED) {
                 UUID actual = jdbc.queryForObject("SELECT shipment_id FROM orders WHERE id=?",
