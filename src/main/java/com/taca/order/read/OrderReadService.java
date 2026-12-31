@@ -68,6 +68,9 @@ public class OrderReadService {
         Map<String, Object> res = buildDetailResponse(id, row, true);
         @SuppressWarnings("unchecked")
         Map<String, Object> data = (Map<String, Object>) res.get("data");
+        @SuppressWarnings("unchecked")
+        Map<String, Object> amounts = (Map<String, Object>) data.get("amounts");
+        amounts.put("absorbed_amount", row.get("absorbed_amount"));
         data.put("buyer_user_id", row.get("buyer_user_id"));
         data.put("timeline", repository.timeline(id));
         return res;

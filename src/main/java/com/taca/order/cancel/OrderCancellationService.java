@@ -21,6 +21,7 @@ import java.util.UUID;
 import org.springframework.http.HttpStatus;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Isolation;
 import org.springframework.transaction.annotation.Transactional;
 import tools.jackson.databind.ObjectMapper;
 
@@ -41,7 +42,7 @@ public class OrderCancellationService {
                 .orElseThrow(() -> error("ORDER_NOT_FOUND", HttpStatus.NOT_FOUND, "Không tìm thấy đơn"));
     }
 
-    @Transactional
+    @Transactional(isolation = Isolation.READ_COMMITTED)
     public String cancel(UUID orderId, UUID actorId, UUID shopId, boolean seller, String key, String reason, long version) {
         if (key == null || key.isBlank() || key.length() > 128)
             throw error("ORDER_INVALID_INPUT", HttpStatus.BAD_REQUEST, "Idempotency-Key không hợp lệ");
@@ -70,6 +71,9 @@ public class OrderCancellationService {
                 || (seller && order.status() != OrderStatus.CONFIRMED && order.status() != OrderStatus.PROCESSING))
             throw error("ORDER_CANCEL_NOT_ALLOWED", HttpStatus.CONFLICT, "Trạng thái đơn không cho phép hủy");
 
+        // Lock order invariant: orders (ORDER BY id) -> voucher_recalc_requests (ORDER BY order_id).
+        jdbc.query("SELECT id FROM orders WHERE checkout_group_id=? ORDER BY id FOR UPDATE",
+                (rs, row) -> UuidBinary.decode(rs.getBytes(1)), UuidBinary.encode(order.checkoutGroupId()));
         try {
             orders.transition(orderId, version, order.status(), OrderStatus.CANCELLED, now,
                     new OrderHistory(UuidV7.generate(), orderId, OrderHistory.Type.STATUS_CHANGED, order.status(),
@@ -81,8 +85,9 @@ public class OrderCancellationService {
             throw error("ORDER_VERSION_CONFLICT", HttpStatus.CONFLICT, "Version đã thay đổi");
         }
         jdbc.update("UPDATE orders SET cancellation_reason=? WHERE id=?", source, UuidBinary.encode(orderId));
-        if ("VNPAY".equals(order.paymentMethod()) && order.status() == OrderStatus.PENDING_PAYMENT)
-            compensation.cancelGroup(order.checkoutGroupId(), source, null);
+        boolean groupCompensated = "VNPAY".equals(order.paymentMethod()) && order.status() == OrderStatus.PENDING_PAYMENT;
+        if (groupCompensated)
+            compensation.cancelGroup(order.checkoutGroupId(), source, null, orderId);
         jdbc.update("UPDATE inventory_commit_intents SET status='EXPIRED',updated_at=? WHERE order_id=? AND status='PENDING'",
                 Timestamp.from(now), UuidBinary.encode(orderId));
         jdbc.update("INSERT IGNORE INTO inventory_release_intents (order_id,reservation_id,idempotency_key,status,created_at,updated_at) "
@@ -104,16 +109,8 @@ public class OrderCancellationService {
                             + "VALUES (?,?,?,'PENDING',?,?)", UuidBinary.encode(orderId), UuidBinary.encode(payment),
                     "cod-order-void-" + orderId, Timestamp.from(now), Timestamp.from(now));
         }
-        var remaining = jdbc.query("SELECT id,payment_status FROM orders WHERE checkout_group_id=? AND status<>'CANCELLED' ORDER BY id",
-                (rs, row) -> Map.of("order_id", UuidBinary.decode(rs.getBytes(1)).toString(),
-                        "payment_captured", "SUCCESS".equals(rs.getString(2))), UuidBinary.encode(order.checkoutGroupId()));
-        var cancelledIds = jdbc.query("SELECT id FROM orders WHERE checkout_group_id=? AND status='CANCELLED' ORDER BY id",
-                (rs, row) -> UuidBinary.decode(rs.getBytes(1)).toString(), UuidBinary.encode(order.checkoutGroupId()));
-        String recalcBody = json.writeValueAsString(Map.of("cancelled_order_ids", cancelledIds,
-                "remaining_orders", remaining));
-        jdbc.update("INSERT INTO voucher_recalc_requests (order_id,checkout_group_id,idempotency_key,status,request_snapshot,created_at,updated_at) "
-                        + "VALUES (?,?,?,'PENDING',?,?,?)", UuidBinary.encode(orderId), UuidBinary.encode(order.checkoutGroupId()),
-                "cancel-" + orderId, recalcBody, Timestamp.from(now), Timestamp.from(now));
+        if (!groupCompensated)
+            compensation.scheduleVoucherRecalc(order.checkoutGroupId(), orderId, now);
         String requestId = org.slf4j.MDC.get("request_id");
         String response = json.writeValueAsString(Map.of("data", Map.of("order_id", orderId.toString(),
                 "status", "CANCELLED", "reason", source, "version", version + 1),

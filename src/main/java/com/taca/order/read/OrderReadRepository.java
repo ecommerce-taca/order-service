@@ -97,8 +97,17 @@ public class OrderReadRepository {
     }
 
     public List<Map<String, Object>> vouchers(UUID id) {
-        return jdbc.query("SELECT scope,code_snapshot,discount_amount FROM order_vouchers WHERE order_id=? ORDER BY scope",
-                (rs, row) -> Map.of("scope", rs.getString(1), "code", rs.getString(2), "discount_amount", rs.getLong(3)), UuidBinary.encode(id));
+        return jdbc.query("SELECT voucher_id,scope,code_snapshot,discount_amount FROM order_vouchers WHERE order_id=? ORDER BY scope",
+                (rs, row) -> {
+                    Map<String, Object> m = new LinkedHashMap<>();
+                    m.put("voucher_id", uuid(rs, "voucher_id"));
+                    String scope = rs.getString(2);
+                    m.put("scope", scope);
+                    m.put("code", rs.getString(3));
+                    m.put("discount_amount", rs.getLong(4));
+                    m.put("funding_source", "SHOP".equals(scope) ? "SHOP" : "PLATFORM");
+                    return m;
+                }, UuidBinary.encode(id));
     }
 
     public List<Map<String, Object>> timeline(UUID id) {
@@ -127,7 +136,7 @@ public class OrderReadRepository {
         for (String key : List.of("order_number", "shop_name_snapshot", "status", "payment_method", "payment_status",
                 "address_snapshot", "shipment_status", "carrier", "tracking_code")) m.put(key, rs.getString(key));
         for (String key : List.of("subtotal", "shop_discount", "platform_discount", "shipping_fee", "freeship_discount",
-                "discount", "tax", "grand_total", "version")) m.put(key, rs.getLong(key));
+                "discount", "tax", "grand_total", "absorbed_amount", "version")) m.put(key, rs.getLong(key));
         m.put("created_at", time(rs, "created_at")); m.put("placed_at", time(rs, "placed_at"));
         return m;
     }
