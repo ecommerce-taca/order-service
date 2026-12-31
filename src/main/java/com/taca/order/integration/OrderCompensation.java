@@ -10,13 +10,17 @@ import java.time.Instant;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Component;
+import org.springframework.transaction.annotation.Isolation;
 import org.springframework.transaction.annotation.Transactional;
 import tools.jackson.databind.ObjectMapper;
 
 @Component
 public class OrderCompensation {
+    private static final Logger log = LoggerFactory.getLogger(OrderCompensation.class);
     private final JdbcTemplate jdbc;
     private final OrderRepository orders;
     private final ObjectMapper json;
@@ -27,9 +31,15 @@ public class OrderCompensation {
         this.json = json;
     }
 
-    @Transactional
+    @Transactional(isolation = Isolation.READ_COMMITTED)
     public void cancelGroup(UUID groupId, String reason, UUID capturedPaymentId) {
-        List<UUID> ids = jdbc.query("SELECT id FROM orders WHERE checkout_group_id=? ORDER BY id",
+        cancelGroup(groupId, reason, capturedPaymentId, null);
+    }
+
+    @Transactional(isolation = Isolation.READ_COMMITTED)
+    public void cancelGroup(UUID groupId, String reason, UUID capturedPaymentId, UUID preferredRecalcOrderId) {
+        // Lock order invariant: orders (ORDER BY id) -> voucher_recalc_requests (ORDER BY order_id).
+        List<UUID> ids = jdbc.query("SELECT id FROM orders WHERE checkout_group_id=? ORDER BY id FOR UPDATE",
                 (rs, n) -> UuidBinary.decode(rs.getBytes(1)), UuidBinary.encode(groupId));
         if (ids.isEmpty()) throw new IllegalStateException("Unknown checkout group");
         Instant now = Instant.now();
@@ -65,7 +75,85 @@ public class OrderCompensation {
                     (rs, n) -> UuidBinary.decode(rs.getBytes(1)), UuidBinary.encode(groupId));
             if (!created.isEmpty()) scheduleCodVoid(groupId, created.getFirst());
         }
+        scheduleVoucherRecalc(groupId, preferredRecalcOrderId, now);
     }
+
+    @Transactional(isolation = Isolation.READ_COMMITTED)
+    public void scheduleVoucherRecalc(UUID groupId, UUID preferredOrderId, Instant now) {
+        var groupOrders = jdbc.query(
+                "SELECT id,status,payment_status FROM orders WHERE checkout_group_id=? ORDER BY id FOR UPDATE",
+                (rs, row) -> new GroupOrder(UuidBinary.decode(rs.getBytes(1)), rs.getString(2), rs.getString(3)),
+                UuidBinary.encode(groupId));
+        var cancelledIds = groupOrders.stream()
+                .filter(o -> "CANCELLED".equals(o.status()))
+                .map(o -> o.id().toString())
+                .toList();
+        if (cancelledIds.isEmpty()) return;
+        // Lock order invariant: orders (ORDER BY id) -> voucher_recalc_requests (ORDER BY order_id).
+        var existingRows = jdbc.query(
+                "SELECT order_id,status,request_snapshot FROM voucher_recalc_requests WHERE checkout_group_id=? ORDER BY order_id FOR UPDATE",
+                (rs, row) -> new ExistingRecalc(UuidBinary.decode(rs.getBytes(1)), rs.getString(2), rs.getString(3)),
+                UuidBinary.encode(groupId));
+        // v1 invariant: cancelled_order_ids uniquely defines the cancellation set to recalculate.
+        // Either a PENDING row will process it or a DONE row has already processed it.
+        if (existingRows.stream().anyMatch(row -> covers(row.snapshot(), cancelledIds))) return;
+        var usedOrderIds = existingRows.stream().map(ExistingRecalc::orderId).collect(java.util.stream.Collectors.toSet());
+        UUID ownerOrderId = null;
+        if (preferredOrderId != null
+                && cancelledIds.contains(preferredOrderId.toString())
+                && !usedOrderIds.contains(preferredOrderId)) {
+            ownerOrderId = preferredOrderId;
+        } else {
+            ownerOrderId = groupOrders.stream()
+                    .map(GroupOrder::id)
+                    .filter(id -> !usedOrderIds.contains(id))
+                    .findFirst()
+                    .orElse(null);
+        }
+        if (ownerOrderId == null) {
+            var diagnostics = existingRows.stream()
+                    .map(row -> row.orderId() + "(status=" + row.status()
+                            + ",snapshot=" + snapshotState(row.snapshot(), cancelledIds) + ")")
+                    .toList();
+            log.error("Cannot schedule voucher recalc: no available owner order. checkout_group_id={}, "
+                    + "cancelled_order_ids={}, existing_requests={}", groupId, cancelledIds, diagnostics);
+            throw new IllegalStateException(
+                    "No available owner order for voucher recalculation in checkout group " + groupId);
+        }
+        var remaining = groupOrders.stream()
+                .filter(o -> !"CANCELLED".equals(o.status()))
+                .map(o -> Map.of("order_id", o.id().toString(),
+                        "payment_captured", "SUCCESS".equals(o.paymentStatus())))
+                .toList();
+        String recalcBody = json.writeValueAsString(Map.of("cancelled_order_ids", cancelledIds,
+                "remaining_orders", remaining));
+        jdbc.update("INSERT INTO voucher_recalc_requests (order_id,checkout_group_id,idempotency_key,status,request_snapshot,created_at,updated_at) "
+                        + "VALUES (?,?,?,'PENDING',?,?,?)",
+                UuidBinary.encode(ownerOrderId), UuidBinary.encode(groupId), "cancel-" + ownerOrderId,
+                recalcBody, java.sql.Timestamp.from(now), java.sql.Timestamp.from(now));
+    }
+
+    private boolean covers(String body, List<String> cancelledIds) {
+        if (body == null || body.isBlank()) return false;
+        try {
+            var set = new java.util.HashSet<String>();
+            json.readTree(body).path("cancelled_order_ids").forEach(node -> set.add(node.asText()));
+            return set.containsAll(cancelledIds);
+        } catch (RuntimeException ex) { return false; }
+    }
+
+    private String snapshotState(String body, List<String> cancelledIds) {
+        if (body == null) return "NULL";
+        if (body.isBlank()) return "BLANK";
+        try {
+            var set = new java.util.HashSet<String>();
+            json.readTree(body).path("cancelled_order_ids").forEach(node -> set.add(node.asText()));
+            return set.containsAll(cancelledIds) ? "COVERS" : "INCOMPLETE";
+        } catch (RuntimeException ex) { return "INVALID_JSON"; }
+    }
+
+    private record GroupOrder(UUID id, String status, String paymentStatus) { }
+    private record ExistingRecalc(UUID orderId, String status, String snapshot) { }
 
     @Transactional
     public void scheduleCodVoid(UUID groupId, UUID paymentId) {

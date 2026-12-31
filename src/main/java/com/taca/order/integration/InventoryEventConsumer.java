@@ -15,6 +15,7 @@ import org.apache.kafka.common.header.Header;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.kafka.annotation.KafkaListener;
 import org.springframework.stereotype.Component;
+import org.springframework.transaction.annotation.Isolation;
 import org.springframework.transaction.annotation.Transactional;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ObjectMapper;
@@ -36,7 +37,7 @@ public class InventoryEventConsumer {
 
     @KafkaListener(topics = "${order.kafka.inventory-events-topic:inventory.events.v1}",
             autoStartup = "${order.phase3.consumer-enabled:false}")
-    @Transactional
+    @Transactional(isolation = Isolation.READ_COMMITTED)
     public void receive(ConsumerRecord<String, String> record) {
         String type = header(record, "event_type");
         String eventId = header(record, "event_id");

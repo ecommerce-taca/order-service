@@ -731,6 +731,57 @@ class OrderRepositoryIntegrationTest {
         assertTrue(snapshot.contains(first.toString()));
         assertTrue(snapshot.contains(second.toString()));
         assertEquals(1, count("voucher_recalc_requests", "order_id", first));
+        assertEquals(1, count("voucher_recalc_requests", "checkout_group_id", group));
+    }
+
+    @Test void buyerCancellingSinglePendingVnpayOrderCreatesSingleRecalcRequest() {
+        UUID group = UuidV7.generate(), orderId = UuidV7.generate();
+        internalController.create("test-token", group.toString(),
+                request(group, List.of(child(orderId, "VNPAY")), "VNPAY"));
+        cancellationService.cancel(orderId, TEST_BUYER, null, false, "cancel-single-" + orderId, "Changed mind", 0);
+        assertEquals(OrderStatus.CANCELLED, repository.findById(orderId).orElseThrow().status());
+        assertEquals(1, count("voucher_recalc_requests", "order_id", orderId));
+        assertEquals(1, count("voucher_recalc_requests", "checkout_group_id", group));
+    }
+
+    @Test void paymentFailedAndExpiredCancelGroupCreateOneRecalcRequestIdempotently() {
+        for (String reason : List.of("FAILED", "EXPIRED")) {
+            UUID group = UuidV7.generate(), first = UuidV7.generate(), second = UuidV7.generate();
+            internalController.create("test-token", group.toString(),
+                    request(group, List.of(child(first, "VNPAY"), child(second, "VNPAY")), "VNPAY"));
+            compensation.cancelGroup(group, reason, null);
+            compensation.cancelGroup(group, reason, null);
+            assertEquals(OrderStatus.CANCELLED, repository.findById(first).orElseThrow().status());
+            assertEquals(OrderStatus.CANCELLED, repository.findById(second).orElseThrow().status());
+            assertEquals(1, count("voucher_recalc_requests", "checkout_group_id", group));
+            String snapshot = jdbc.queryForObject(
+                    "SELECT request_snapshot FROM voucher_recalc_requests WHERE checkout_group_id=?",
+                    String.class, UuidBinary.encode(group));
+            assertTrue(snapshot.contains(first.toString()));
+            assertTrue(snapshot.contains(second.toString()));
+        }
+    }
+
+    @Test void partialCancelThenGroupCompensationCreatesSecondCoveringRequestWithoutPkConflict() {
+        UUID group = UuidV7.generate(), first = UuidV7.generate(), second = UuidV7.generate();
+        UUID payment = UUID.randomUUID();
+        internalController.create("test-token", group.toString(),
+                request(group, List.of(child(first, "VNPAY"), child(second, "VNPAY")), "VNPAY"));
+        jdbc.update("UPDATE payment_create_intents SET status='CREATED',payment_id=? WHERE checkout_group_id=?",
+                UuidBinary.encode(payment), UuidBinary.encode(group));
+        jdbc.update("UPDATE orders SET status='CONFIRMED',payment_status='SUCCESS',payment_id=? WHERE checkout_group_id=?",
+                UuidBinary.encode(payment), UuidBinary.encode(group));
+        cancellationService.cancel(first, TEST_BUYER, null, false, "partial-then-comp-" + first, "Changed mind", 0);
+        assertEquals(1, count("voucher_recalc_requests", "order_id", first));
+        compensation.cancelGroup(group, "STOCK_FAILURE", payment);
+        compensation.cancelGroup(group, "STOCK_FAILURE", payment);
+        assertEquals(OrderStatus.CANCELLED, repository.findById(second).orElseThrow().status());
+        assertEquals(2, count("voucher_recalc_requests", "checkout_group_id", group));
+        String secondSnapshot = jdbc.queryForObject(
+                "SELECT request_snapshot FROM voucher_recalc_requests WHERE order_id=?",
+                String.class, UuidBinary.encode(second));
+        assertTrue(secondSnapshot.contains(first.toString()));
+        assertTrue(secondSnapshot.contains(second.toString()));
     }
 
     @Test void partialRefundCompletionOnlyMarksCancelledOrderRefunded() {
