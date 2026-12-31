@@ -1,0 +1,110 @@
+name: Mirror MinIO Image to GHCR
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_image:
+        description: "Digest-pinned source image for MinIO RELEASE.2025-09-07T16-13-09Z"
+        required: false
+        type: string
+        default: "public.ecr.aws/y9w4h2u9/minio@sha256:14cea493d9a34af32f524e538b8346cf79f3321eff8e708c1e2960462bd8936e"
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  mirror:
+    name: Mirror MinIO RELEASE.2025-09-07T16-13-09Z
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      TARGET_REPO: ghcr.io/ecommerce-taca/minio
+      TARGET_TAG: RELEASE.2025-09-07T16-13-09Z
+      SOURCE_IMAGE: ${{ inputs.source_image || 'public.ecr.aws/y9w4h2u9/minio@sha256:14cea493d9a34af32f524e538b8346cf79f3321eff8e708c1e2960462bd8936e' }}
+    steps:
+      - name: Validate source image reference
+        run: |
+          if ! printf '%s' "${SOURCE_IMAGE}" | grep -Eq '^[^[:space:]]+@sha256:[0-9a-f]{64}$'; then
+            echo "ERROR: source_image must be pinned by immutable sha256 digest (got: ${SOURCE_IMAGE})" >&2
+            exit 1
+          fi
+          echo "Verified immutable source_image format: ${SOURCE_IMAGE}"
+
+      - name: Log in to GHCR
+        env:
+          GHCR_TOKEN: ${{ github.token }}
+        run: printf '%s' "${GHCR_TOKEN}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+
+      - name: Pull verified source image
+        run: |
+          for attempt in 1 2 3; do
+            echo "Pull attempt ${attempt}/3: ${SOURCE_IMAGE}"
+            if timeout 180 docker pull "${SOURCE_IMAGE}"; then
+              echo "Pulled ${SOURCE_IMAGE}"
+              exit 0
+            fi
+            if [ "${attempt}" -lt 3 ]; then
+              DELAY=$((attempt * 10))
+              echo "Pull attempt ${attempt} failed; retrying in ${DELAY}s..." >&2
+              sleep "${DELAY}"
+            fi
+          done
+          echo "ERROR: Could not pull ${SOURCE_IMAGE}. If public.ecr.aws returned 'Data limit exceeded', push the cached local RELEASE.2025-09-07T16-13-09Z image directly to ${TARGET_REPO}:${TARGET_TAG} or re-run with another digest-pinned source_image." >&2
+          exit 1
+
+      - name: Tag and push image to GHCR
+        id: push
+        run: |
+          TARGET_REF="${TARGET_REPO}:${TARGET_TAG}"
+          docker tag "${SOURCE_IMAGE}" "${TARGET_REF}"
+
+          PUSH_LOG="$(mktemp)"
+          trap 'rm -f "${PUSH_LOG}"' EXIT
+          docker push "${TARGET_REF}" | tee "${PUSH_LOG}"
+
+          DIGEST="$(awk -F'digest: ' '/digest: sha256:[0-9a-f]{64}/ {split($2, a, " "); d = a[1]} END {print d}' "${PUSH_LOG}")"
+          if [ -z "${DIGEST}" ]; then
+            DIGEST="$(docker image inspect "${TARGET_REF}" --format '{{range .RepoDigests}}{{println .}}{{end}}' \
+              | awk -F@ -v repo="${TARGET_REPO}" '$1 == repo {print $2; exit}')"
+          fi
+          if ! printf '%s' "${DIGEST}" | grep -Eq '^sha256:[0-9a-f]{64}$'; then
+            echo "ERROR: Failed to determine pushed sha256 digest for ${TARGET_REF}" >&2
+            exit 1
+          fi
+
+          PINNED_REF="${TARGET_REPO}@${DIGEST}"
+          echo "digest=${DIGEST}" >> "${GITHUB_OUTPUT}"
+          echo "pinned_ref=${PINNED_REF}" >> "${GITHUB_OUTPUT}"
+          echo "Pushed immutable reference: ${PINNED_REF}"
+
+      - name: Verify pull by immutable digest
+        env:
+          PINNED_REF: ${{ steps.push.outputs.pinned_ref }}
+          EXPECTED_DIGEST: ${{ steps.push.outputs.digest }}
+        run: |
+          docker image rm "${PINNED_REF}" "${TARGET_REPO}:${TARGET_TAG}" >/dev/null 2>&1 || true
+          docker pull "${PINNED_REF}"
+          ACTUAL_DIGEST="$(docker image inspect "${PINNED_REF}" --format '{{range .RepoDigests}}{{println .}}{{end}}' \
+            | awk -F@ -v repo="${TARGET_REPO}" '$1 == repo {print $2; exit}')"
+          if [ "${ACTUAL_DIGEST}" != "${EXPECTED_DIGEST}" ]; then
+            echo "ERROR: Digest mismatch after pull (expected ${EXPECTED_DIGEST}, got ${ACTUAL_DIGEST:-<empty>})" >&2
+            exit 1
+          fi
+          PLATFORM="$(docker image inspect "${PINNED_REF}" --format '{{.Os}}/{{.Architecture}}')"
+          echo "Verified ${PINNED_REF} (${PLATFORM})"
+          {
+            echo "### MinIO Mirror Result"
+            echo ""
+            echo "- Target tag: \`${TARGET_REPO}:${TARGET_TAG}\`"
+            echo "- Immutable digest: \`${EXPECTED_DIGEST}\`"
+            echo "- Platform: \`${PLATFORM}\`"
+            echo ""
+            echo "Set repository variable \`MINIO_IMAGE\` to:"
+            echo ""
+            echo "\`\`\`text"
+            echo "${PINNED_REF}"
+            echo "\`\`\`"
+            echo ""
+            echo "Then set repository variable \`MINIO_REQUIRE_GHCR\` to \`true\` to enforce GHCR in CI."
+          } >> "${GITHUB_STEP_SUMMARY}"
