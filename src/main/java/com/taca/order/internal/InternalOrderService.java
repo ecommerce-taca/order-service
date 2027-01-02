@@ -107,12 +107,18 @@ public class InternalOrderService {
             if (!itemNodes.isArray() || itemNodes.isEmpty()) throw invalid("items không được rỗng");
             List<OrderItem> items = new ArrayList<>();
             for (JsonNode item : itemNodes) {
-                items.add(new OrderItem(uuid7(item, "order_item_id"), orderId, uuid(item, "product_id"),
-                        uuid(item, "sku_id"), shopId, required(item, "title_snapshot"),
-                        optional(item, "variant_label_snapshot"), optional(item, "seller_sku_snapshot"),
-                        number(item, "unit_price"), Math.toIntExact(number(item, "quantity")), number(item, "line_total"),
-                        Math.toIntExact(number(item, "tax_rate_bps")), number(item, "tax_amount"),
-                        number(item, "discount_allocated")));
+                try {
+                    items.add(new OrderItem(uuid7(item, "order_item_id"), orderId, uuid(item, "product_id"),
+                            uuid(item, "sku_id"), shopId, required(item, "title_snapshot"),
+                            optional(item, "variant_label_snapshot"), optional(item, "seller_sku_snapshot"),
+                            number(item, "unit_price"), Math.toIntExact(number(item, "quantity")), number(item, "line_total"),
+                            Math.toIntExact(number(item, "tax_rate_bps")), number(item, "tax_amount"),
+                            number(item, "discount_allocated"),
+                            optionalInt(item, "weight_gram", 0, 1_000_000),
+                            optionalInt(item, "length_mm", 1, 10_000),
+                            optionalInt(item, "width_mm", 1, 10_000),
+                            optionalInt(item, "height_mm", 1, 10_000)));
+                } catch (IllegalArgumentException ex) { throw invalid(ex.getMessage()); }
             }
             JsonNode voucherNodes = child.path("applied_vouchers");
             if (!voucherNodes.isArray()) throw invalid("applied_vouchers phải là array");
@@ -267,6 +273,14 @@ public class InternalOrderService {
         JsonNode value = node.path(field);
         if (!value.isIntegralNumber() || !value.canConvertToLong()) throw invalid("Sai số nguyên " + field);
         return value.longValue();
+    }
+    private static Integer optionalInt(JsonNode node, String field, int min, int max) {
+        JsonNode value = node.path(field);
+        if (value.isMissingNode() || value.isNull()) return null;
+        if (!value.isIntegralNumber() || !value.canConvertToInt()) throw invalid("Sai số nguyên " + field);
+        int parsed = value.intValue();
+        if (parsed < min || parsed > max) throw invalid("Giá trị " + field + " nằm ngoài phạm vi hợp lệ");
+        return parsed;
     }
     private static Instant instant(JsonNode node, String field) {
         try { return Instant.parse(required(node, field)); }

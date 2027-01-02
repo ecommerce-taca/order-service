@@ -184,10 +184,23 @@ public class FulfillmentService {
                 Integer.class, UuidBinary.encode(id)); return count != null && count > 0;
     }
     private List<Map<String, Object>> shipmentItems(UUID id) {
-        return jdbc.query("SELECT sku_id,product_id,title_snapshot,quantity FROM order_items WHERE order_id=? ORDER BY id",
-                (rs, n) -> Map.of("sku_id", UuidBinary.decode(rs.getBytes(1)).toString(),
-                        "product_id", UuidBinary.decode(rs.getBytes(2)).toString(), "title", rs.getString(3),
-                        "quantity", rs.getInt(4)), UuidBinary.encode(id));
+        return jdbc.query("SELECT sku_id,product_id,title_snapshot,quantity,weight_gram,length_mm,width_mm,height_mm FROM order_items WHERE order_id=? ORDER BY id",
+                (rs, n) -> {
+                    Map<String, Object> item = new LinkedHashMap<>();
+                    item.put("sku_id", UuidBinary.decode(rs.getBytes(1)).toString());
+                    item.put("product_id", UuidBinary.decode(rs.getBytes(2)).toString());
+                    item.put("title", rs.getString(3));
+                    item.put("quantity", rs.getInt(4));
+                    Integer weightGram = rs.getObject(5, Integer.class);
+                    Integer lengthMm = rs.getObject(6, Integer.class);
+                    Integer widthMm = rs.getObject(7, Integer.class);
+                    Integer heightMm = rs.getObject(8, Integer.class);
+                    if (weightGram != null) item.put("weight_gram", weightGram);
+                    if (lengthMm != null) item.put("length_mm", lengthMm);
+                    if (widthMm != null) item.put("width_mm", widthMm);
+                    if (heightMm != null) item.put("height_mm", heightMm);
+                    return item;
+                }, UuidBinary.encode(id));
     }
     private OrderSnapshot owned(UUID id, List<UUID> shops) {
         OrderSnapshot order = orders.findById(id).orElseThrow(() -> error("ORDER_NOT_FOUND", HttpStatus.NOT_FOUND, "Không tìm thấy đơn"));
