@@ -178,25 +178,36 @@ public class FulfillmentService {
                 "version", orders.findById(id).orElseThrow().version()));
     }
     private void discardUnavailableCarrier(UUID id, String key, OrderRequestException ex) {
-        if ("SHIPMENT_PARCEL_DATA_MISSING".equals(ex.code())) {
-            String reason = ex.getMessage() == null || ex.getMessage().isBlank()
-                    ? ex.code()
-                    : ex.code() + ": " + ex.getMessage();
-            if (reason.length() > 1024) reason = reason.substring(0, 1024);
-            int updated = jdbc.update(
-                    "UPDATE shipment_create_intents SET status='FAILED',last_error=?,next_reconcile_at=NULL,updated_at=NOW(6) "
-                            + "WHERE order_id=? AND idempotency_key=? AND status='PENDING_RECONCILIATION'",
-                    reason, UuidBinary.encode(id), key);
-            if (updated == 0) {
-                log.warn("Shipment intent terminal failure transition matched 0 rows: order_id={}, key={}, code={}",
-                        id, key, ex.code());
-            }
-            return;
-        }
         if ("SHIPMENT_CARRIER_UNAVAILABLE_FOR_ORDER".equals(ex.code())) {
             jdbc.update("DELETE FROM shipment_create_intents WHERE order_id=? AND idempotency_key=? AND status='PENDING_RECONCILIATION'",
                     UuidBinary.encode(id), key);
+            return;
         }
+        if (isRetryableCreateError(ex)) {
+            return;
+        }
+        String reason = ex.getMessage() == null || ex.getMessage().isBlank()
+                ? ex.code()
+                : ex.code() + ": " + ex.getMessage();
+        if (reason.length() > 1024) reason = reason.substring(0, 1024);
+        int updated = jdbc.update(
+                "UPDATE shipment_create_intents SET status='FAILED',last_error=?,next_reconcile_at=NULL,updated_at=NOW(6) "
+                        + "WHERE order_id=? AND idempotency_key=? AND status='PENDING_RECONCILIATION'",
+                reason, UuidBinary.encode(id), key);
+        if (updated == 0) {
+            log.warn("Shipment intent terminal failure transition matched 0 rows: order_id={}, key={}, code={}",
+                    id, key, ex.code());
+        }
+    }
+    static boolean isRetryableCreateError(OrderRequestException ex) {
+        if ("ORDER_DEPENDENCY_UNAVAILABLE".equals(ex.code()) || "SHIPMENT_CARRIER_TIMEOUT".equals(ex.code())) {
+            return true;
+        }
+        HttpStatus status = ex.status();
+        return status.is5xxServerError()
+                || status == HttpStatus.REQUEST_TIMEOUT
+                || status == HttpStatus.TOO_EARLY
+                || status == HttpStatus.TOO_MANY_REQUESTS;
     }
     private static String extractErrorCode(String lastError) {
         if (lastError == null || lastError.isBlank()) return "SHIPMENT_CREATE_FAILED";

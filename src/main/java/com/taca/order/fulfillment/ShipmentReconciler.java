@@ -31,8 +31,13 @@ public class ShipmentReconciler {
                 var result = fulfillment.reconcile(id, rows.getFirst().key(), rows.getFirst().body());
                 if (result.httpStatus() == 202) retry(id, "WAITING_SHIPMENT");
             } catch (OrderRequestException ex) {
-                if ("SHIPMENT_PARCEL_DATA_MISSING".equals(ex.code())) {
-                    log.warn("Shipment reconciliation terminated permanently: order_id={}, code={}", id, ex.code());
+                if ("SHIPMENT_CARRIER_UNAVAILABLE_FOR_ORDER".equals(ex.code())) {
+                    log.warn("Shipment reconciliation cleared unavailable carrier intent: order_id={}, code={}", id, ex.code());
+                    continue;
+                }
+                if (!FulfillmentService.isRetryableCreateError(ex)) {
+                    log.warn("Shipment reconciliation terminated permanently: order_id={}, code={}, status={}",
+                            id, ex.code(), ex.status().value());
                     continue;
                 }
                 retry(id, "SHIPMENT_UNAVAILABLE");

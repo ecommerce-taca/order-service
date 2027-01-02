@@ -138,4 +138,104 @@ class ShipmentReconciliationFailureTest {
         assertEquals("SHIPMENT_PARCEL_DATA_MISSING", ex.code());
         verifyNoInteractions(shipping);
     }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void terminalValidationAuthAndConflictErrorsMarkFailedWithoutInfiniteRetry() {
+        UUID orderId = UuidV7.generate();
+        String key = "ship-term-" + orderId;
+        String[][] cases = {
+                { "SHIPMENT_INVALID_INPUT", "400" },
+                { "SHIPMENT_FORBIDDEN", "403" },
+                { "SHIPMENT_IDEMPOTENCY_CONFLICT", "409" },
+        };
+        for (String[] c : cases) {
+            OrderRepository orders = mock(OrderRepository.class);
+            JdbcTemplate jdbc = mock(JdbcTemplate.class);
+            ShippingClient shipping = mock(ShippingClient.class);
+            TransactionTemplate tx = mock(TransactionTemplate.class);
+            when(jdbc.query(contains("SELECT order_id FROM shipment_create_intents"), any(RowMapper.class)))
+                    .thenReturn(List.of(orderId));
+            when(jdbc.query(contains("SELECT idempotency_key,request_snapshot FROM shipment_create_intents"),
+                    any(RowMapper.class), any(byte[].class)))
+                    .thenAnswer(inv -> {
+                        RowMapper<?> rm = inv.getArgument(1);
+                        java.sql.ResultSet rs = mock(java.sql.ResultSet.class);
+                        when(rs.getString(1)).thenReturn(key);
+                        when(rs.getString(2)).thenReturn("{}");
+                        return List.of(rm.mapRow(rs, 0));
+                    });
+            when(shipping.create(eq(key), anyString())).thenThrow(new OrderRequestException(
+                    c[0], HttpStatus.valueOf(Integer.parseInt(c[1])), "Rejected"));
+            when(jdbc.update(contains("SET status='FAILED'"), anyString(), eq(UuidBinary.encode(orderId)), eq(key)))
+                    .thenReturn(1);
+
+            FulfillmentService fulfillment = new FulfillmentService(orders, jdbc, shipping, tx, json);
+            new ShipmentReconciler(jdbc, fulfillment).process();
+
+            verify(jdbc).update(contains("SET status='FAILED'"),
+                    contains(c[0]), eq(UuidBinary.encode(orderId)), eq(key));
+            verify(jdbc, never()).update(contains("attempt_count=attempt_count+1"), anyString(), any(byte[].class));
+        }
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void rateLimitAndTimeoutErrorsRemainRetryableAndCarrierUnavailableDeletesIntent() {
+        UUID orderId = UuidV7.generate();
+        String key = "ship-retry-" + orderId;
+        for (HttpStatus status : List.of(HttpStatus.TOO_MANY_REQUESTS, HttpStatus.REQUEST_TIMEOUT)) {
+            OrderRepository orders = mock(OrderRepository.class);
+            JdbcTemplate jdbc = mock(JdbcTemplate.class);
+            ShippingClient shipping = mock(ShippingClient.class);
+            TransactionTemplate tx = mock(TransactionTemplate.class);
+            when(jdbc.query(contains("SELECT order_id FROM shipment_create_intents"), any(RowMapper.class)))
+                    .thenReturn(List.of(orderId));
+            when(jdbc.query(contains("SELECT idempotency_key,request_snapshot FROM shipment_create_intents"),
+                    any(RowMapper.class), any(byte[].class)))
+                    .thenAnswer(inv -> {
+                        RowMapper<?> rm = inv.getArgument(1);
+                        java.sql.ResultSet rs = mock(java.sql.ResultSet.class);
+                        when(rs.getString(1)).thenReturn(key);
+                        when(rs.getString(2)).thenReturn("{}");
+                        return List.of(rm.mapRow(rs, 0));
+                    });
+            when(shipping.create(eq(key), anyString())).thenThrow(new OrderRequestException("RATE_LIMIT", status, "Wait"));
+            when(jdbc.update(contains("attempt_count=attempt_count+1"), anyString(), any(byte[].class))).thenReturn(1);
+
+            FulfillmentService fulfillment = new FulfillmentService(orders, jdbc, shipping, tx, json);
+            new ShipmentReconciler(jdbc, fulfillment).process();
+
+            verify(jdbc, never()).update(contains("SET status='FAILED'"), any(Object[].class));
+            verify(jdbc).update(contains("attempt_count=attempt_count+1"), eq("SHIPMENT_UNAVAILABLE"),
+                    eq(UuidBinary.encode(orderId)));
+        }
+
+        OrderRepository orders = mock(OrderRepository.class);
+        JdbcTemplate jdbc = mock(JdbcTemplate.class);
+        ShippingClient shipping = mock(ShippingClient.class);
+        TransactionTemplate tx = mock(TransactionTemplate.class);
+        when(jdbc.query(contains("SELECT order_id FROM shipment_create_intents"), any(RowMapper.class)))
+                .thenReturn(List.of(orderId));
+        when(jdbc.query(contains("SELECT idempotency_key,request_snapshot FROM shipment_create_intents"),
+                any(RowMapper.class), any(byte[].class)))
+                .thenAnswer(inv -> {
+                    RowMapper<?> rm = inv.getArgument(1);
+                    java.sql.ResultSet rs = mock(java.sql.ResultSet.class);
+                    when(rs.getString(1)).thenReturn(key);
+                    when(rs.getString(2)).thenReturn("{}");
+                    return List.of(rm.mapRow(rs, 0));
+                });
+        when(shipping.create(eq(key), anyString())).thenThrow(new OrderRequestException(
+                "SHIPMENT_CARRIER_UNAVAILABLE_FOR_ORDER", HttpStatus.BAD_REQUEST, "Carrier off"));
+        when(jdbc.update(contains("DELETE FROM shipment_create_intents"), eq(UuidBinary.encode(orderId)), eq(key)))
+                .thenReturn(1);
+
+        FulfillmentService fulfillment = new FulfillmentService(orders, jdbc, shipping, tx, json);
+        new ShipmentReconciler(jdbc, fulfillment).process();
+
+        verify(jdbc).update(contains("DELETE FROM shipment_create_intents"), eq(UuidBinary.encode(orderId)), eq(key));
+        verify(jdbc, never()).update(contains("SET status='FAILED'"), any(Object[].class));
+        verify(jdbc, never()).update(contains("attempt_count=attempt_count+1"), anyString(), any(byte[].class));
+    }
 }
