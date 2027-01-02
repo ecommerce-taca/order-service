@@ -45,6 +45,9 @@ logging:
       console: logstash
 
 order:
+  delivery:
+    auto-confirm-days: ${ORDER_DELIVERY_AUTO_CONFIRM_DAYS:7}
+    poll-ms: ${ORDER_DELIVERY_POLL_MS:60000}
   export:
     minio-endpoint: ${ORDER_MINIO_ENDPOINT:http://localhost:9000}
     minio-access-key: ${ORDER_MINIO_ACCESS_KEY:}

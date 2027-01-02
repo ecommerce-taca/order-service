@@ -78,19 +78,10 @@ public class ShipmentEventConsumer {
         var current = orders.findById(orderId).orElseThrow();
         if ("shipment.delivered".equals(type) && current.status() == OrderStatus.SHIPPED) {
             Instant at = Instant.parse(payload.path("delivered_at").asText());
-            List<Map<String, Object>> items = jdbc.query("SELECT product_id,sku_id FROM order_items WHERE order_id=?",
-                    (rs, n) -> Map.of("product_id", UuidBinary.decode(rs.getBytes(1)).toString(),
-                            "sku_id", UuidBinary.decode(rs.getBytes(2)).toString()), UuidBinary.encode(orderId));
-            orders.transition(orderId, current.version(), OrderStatus.SHIPPED, OrderStatus.DELIVERED, at,
-                    new OrderHistory(UuidV7.generate(), orderId, OrderHistory.Type.STATUS_CHANGED,
-                            OrderStatus.SHIPPED, OrderStatus.DELIVERED, OrderHistory.Source.SHIPMENT, null, at),
-                    new OutboxEvent(UuidV7.generate(), "ORDER", orderId, "order.delivered", 1,
-                            json.writeValueAsString(Map.of("order_id", orderId.toString(), "order_code", order.orderNumber(),
-                                    "buyer", Map.of("user_id", order.buyerUserId().toString(), "email", order.buyerEmail()),
-                                    "items", items, "delivered_at", at.toString())), at));
-            jdbc.update("UPDATE orders SET delivered_at=COALESCE(delivered_at,?) WHERE id=?",
-                    Timestamp.from(at), UuidBinary.encode(orderId));
-        } else if ("shipment.failed".equals(type) && current.status() != OrderStatus.DELIVERED) {
+            jdbc.update("UPDATE orders SET shipment_delivered_at=COALESCE(shipment_delivered_at,?) WHERE id=?",
+                    java.sql.Timestamp.from(at), UuidBinary.encode(orderId));
+        } else if ("shipment.failed".equals(type) && current.status() != OrderStatus.DELIVERED
+                && !"DELIVERED".equals(currentShipmentStatus)) {
             Instant at = eventTime(payload, root);
             Map<String, Object> detail = new LinkedHashMap<>();
             detail.put("shipment_id", ShipmentIdCodec.format(shipmentId));
@@ -102,6 +93,7 @@ public class ShipmentEventConsumer {
                     OrderHistory.Type.DELIVERY_FAILED.name(), current.status().name(), null,
                     OrderHistory.Source.SHIPMENT.name(), json.writeValueAsString(detail), Timestamp.from(at));
         }
+        if ("shipment.delivered".equals(type)) state = "DELIVERED";
         String effectiveState = shouldUpdateShipmentStatus(currentShipmentStatus, state) ? state : currentShipmentStatus;
         if (effectiveState != null && !effectiveState.isBlank()) {
             jdbc.update("UPDATE orders SET shipment_id=?,shipment_status=?,"
