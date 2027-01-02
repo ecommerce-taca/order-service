@@ -62,26 +62,39 @@ public class ShipmentEventConsumer {
         String state = payload.path("new_status").asText(payload.path("status").asText());
         String carrier = payload.path("carrier").asText();
         String tracking = payload.path("tracking_code").asText();
-        if (("shipment.created".equals(type) || "shipment.delivered".equals(type)
-                || ("shipment.status_changed".equals(type) && List.of("CREATED", "PICKED_UP", "IN_TRANSIT").contains(state)))
-                && order.status() == OrderStatus.PROCESSING && !tracking.isBlank()) {
+        boolean isDeliveredEvent = "shipment.delivered".equals(type);
+        boolean deliveredBlockedByTerminal = isDeliveredEvent
+                && ("CANCELLED".equals(currentShipmentStatus) || "RETURNED".equals(currentShipmentStatus));
+        boolean canShip = (isDeliveredEvent && !deliveredBlockedByTerminal)
+                || (("shipment.created".equals(type)
+                        || ("shipment.status_changed".equals(type)
+                                && List.of("CREATED", "PICKED_UP", "IN_TRANSIT").contains(state)))
+                        && !tracking.isBlank());
+        if (canShip && order.status() == OrderStatus.PROCESSING) {
             Instant now = Instant.now();
+            Map<String, Object> shippedPayload = new LinkedHashMap<>();
+            shippedPayload.put("order_id", orderId.toString());
+            shippedPayload.put("shipment_id", ShipmentIdCodec.format(shipmentId));
+            shippedPayload.put("carrier", carrier);
+            if (!tracking.isBlank()) shippedPayload.put("tracking_code", tracking);
+            shippedPayload.put("shipped_at", now.toString());
             orders.transition(orderId, order.version(), OrderStatus.PROCESSING, OrderStatus.SHIPPED, now,
                     new OrderHistory(UuidV7.generate(), orderId, OrderHistory.Type.STATUS_CHANGED,
                             OrderStatus.PROCESSING, OrderStatus.SHIPPED, OrderHistory.Source.SHIPMENT, null, now),
                     new OutboxEvent(UuidV7.generate(), "ORDER", orderId, "order.shipped", 1,
-                            json.writeValueAsString(Map.of("order_id", orderId.toString(), "shipment_id", ShipmentIdCodec.format(shipmentId),
-                                    "carrier", carrier, "tracking_code", tracking, "shipped_at", now.toString())), now));
+                            json.writeValueAsString(shippedPayload), now));
             jdbc.update("UPDATE shipment_create_intents SET status='COMPLETED',shipment_id=?,updated_at=NOW(6) "
                     + "WHERE order_id=? AND status='PENDING_RECONCILIATION'", UuidBinary.encode(shipmentId), UuidBinary.encode(orderId));
         }
         var current = orders.findById(orderId).orElseThrow();
-        if ("shipment.delivered".equals(type) && current.status() == OrderStatus.SHIPPED) {
-            Instant at = Instant.parse(payload.path("delivered_at").asText());
+        if (isDeliveredEvent && !deliveredBlockedByTerminal && current.status() == OrderStatus.SHIPPED) {
+            String deliveredRaw = payload.path("delivered_at").asText();
+            Instant at = deliveredRaw.isBlank() ? eventTime(payload, root) : Instant.parse(deliveredRaw);
             jdbc.update("UPDATE orders SET shipment_delivered_at=COALESCE(shipment_delivered_at,?) WHERE id=?",
                     java.sql.Timestamp.from(at), UuidBinary.encode(orderId));
         } else if ("shipment.failed".equals(type) && current.status() != OrderStatus.DELIVERED
-                && !"DELIVERED".equals(currentShipmentStatus)) {
+                && !List.of("DELIVERED", "CANCELLED", "RETURNED", "RETURNING").contains(
+                        currentShipmentStatus == null ? "" : currentShipmentStatus)) {
             Instant at = eventTime(payload, root);
             Map<String, Object> detail = new LinkedHashMap<>();
             detail.put("shipment_id", ShipmentIdCodec.format(shipmentId));
@@ -93,12 +106,15 @@ public class ShipmentEventConsumer {
                     OrderHistory.Type.DELIVERY_FAILED.name(), current.status().name(), null,
                     OrderHistory.Source.SHIPMENT.name(), json.writeValueAsString(detail), Timestamp.from(at));
         }
-        if ("shipment.delivered".equals(type)) state = "DELIVERED";
-        String effectiveState = shouldUpdateShipmentStatus(currentShipmentStatus, state) ? state : currentShipmentStatus;
-        if (effectiveState != null && !effectiveState.isBlank()) {
+        if (isDeliveredEvent) state = "DELIVERED";
+        if (shouldUpdateShipmentStatus(currentShipmentStatus, state)) {
             jdbc.update("UPDATE orders SET shipment_id=?,shipment_status=?,"
                             + "carrier=COALESCE(NULLIF(?,''),carrier),tracking_code=COALESCE(NULLIF(?,''),tracking_code) WHERE id=?",
-                    UuidBinary.encode(shipmentId), effectiveState, carrier, tracking, UuidBinary.encode(orderId));
+                    UuidBinary.encode(shipmentId), state, carrier, tracking, UuidBinary.encode(orderId));
+        } else if (currentShipment == null || !tracking.isBlank() || !carrier.isBlank()) {
+            jdbc.update("UPDATE orders SET shipment_id=COALESCE(shipment_id,?),"
+                            + "carrier=COALESCE(NULLIF(?,''),carrier),tracking_code=COALESCE(NULLIF(?,''),tracking_code) WHERE id=?",
+                    UuidBinary.encode(shipmentId), carrier, tracking, UuidBinary.encode(orderId));
         }
     }
 
@@ -108,14 +124,25 @@ public class ShipmentEventConsumer {
         return value.isBlank() ? Instant.now() : Instant.parse(value);
     }
 
-    private static boolean shouldUpdateShipmentStatus(String currentStatus, String nextStatus) {
+    private static final Map<String, List<String>> ALLOWED_SHIPMENT_TRANSITIONS = Map.of(
+            "PENDING_RECONCILIATION", List.of("CREATED", "PICKED_UP", "IN_TRANSIT", "OUT_FOR_DELIVERY", "DELIVERED", "FAILED", "CANCELLED", "RETURNING", "RETURNED"),
+            "CREATED", List.of("PICKED_UP", "IN_TRANSIT", "OUT_FOR_DELIVERY", "DELIVERED", "FAILED", "CANCELLED", "RETURNING", "RETURNED"),
+            "PICKED_UP", List.of("IN_TRANSIT", "OUT_FOR_DELIVERY", "DELIVERED", "FAILED", "RETURNING", "RETURNED"),
+            "IN_TRANSIT", List.of("OUT_FOR_DELIVERY", "DELIVERED", "FAILED", "RETURNING", "RETURNED"),
+            "OUT_FOR_DELIVERY", List.of("DELIVERED", "FAILED", "RETURNING", "RETURNED"),
+            "FAILED", List.of("IN_TRANSIT", "OUT_FOR_DELIVERY", "DELIVERED", "RETURNING", "RETURNED"),
+            "RETURNING", List.of("RETURNED"),
+            "DELIVERED", List.of(),
+            "CANCELLED", List.of(),
+            "RETURNED", List.of()
+    );
+
+    static boolean shouldUpdateShipmentStatus(String currentStatus, String nextStatus) {
         if (nextStatus == null || nextStatus.isBlank()) return false;
+        if (!ALLOWED_SHIPMENT_TRANSITIONS.containsKey(nextStatus)) return false;
         if (currentStatus == null || currentStatus.isBlank()) return true;
-        if ("DELIVERED".equals(currentStatus)) return false;
-        if ("PENDING_RECONCILIATION".equals(nextStatus) && !"PENDING_RECONCILIATION".equals(currentStatus)) return false;
-        if ("CREATED".equals(nextStatus) && !"PENDING_RECONCILIATION".equals(currentStatus) && !"CREATED".equals(currentStatus)) return false;
-        if ("PICKED_UP".equals(nextStatus) && List.of("IN_TRANSIT", "FAILED", "CANCELLED").contains(currentStatus)) return false;
-        return true;
+        if (currentStatus.equals(nextStatus)) return false;
+        return ALLOWED_SHIPMENT_TRANSITIONS.getOrDefault(currentStatus, List.of()).contains(nextStatus);
     }
 
     private record LockedOrder(byte[] shipmentId, String shipmentStatus) { }

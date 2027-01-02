@@ -127,6 +127,18 @@ public class OrderReadRepository {
         }, UuidBinary.encode(id)).stream().findFirst().orElse(null);
     }
 
+    public Map<String, Object> shipmentCreateFailure(UUID id) {
+        return jdbc.query("SELECT status,last_error,attempt_count,updated_at FROM shipment_create_intents WHERE order_id=? AND status='FAILED'",
+                (rs, row) -> {
+                    Map<String, Object> m = new LinkedHashMap<>();
+                    m.put("status", rs.getString("status"));
+                    m.put("last_error", rs.getString("last_error"));
+                    m.put("attempt_count", rs.getInt("attempt_count"));
+                    m.put("updated_at", time(rs, "updated_at"));
+                    return m;
+                }, UuidBinary.encode(id)).stream().findFirst().orElse(null);
+    }
+
     private static Map<String, Object> row(ResultSet rs) throws SQLException {
         Map<String, Object> m = new LinkedHashMap<>();
         for (String key : List.of("id", "checkout_group_id", "buyer_user_id", "shop_id", "payment_id"))

@@ -56,11 +56,13 @@ public class OrderRepository {
                 order.addressSnapshot(), Timestamp.from(order.createdAt()), Timestamp.from(order.createdAt()),
                 Timestamp.from(order.createdAt()), order.version());
         for (var item : graph.items()) {
-            jdbc.update("INSERT INTO order_items (id, order_id, product_id, sku_id, shop_id, title_snapshot, variant_label_snapshot, seller_sku_snapshot, unit_price, quantity, line_total, tax_rate_bps, tax_amount, discount_allocated, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            jdbc.update("INSERT INTO order_items (id, order_id, product_id, sku_id, shop_id, title_snapshot, variant_label_snapshot, seller_sku_snapshot, unit_price, quantity, line_total, tax_rate_bps, tax_amount, discount_allocated, weight_gram, length_mm, width_mm, height_mm, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                     UuidBinary.encode(item.id()), UuidBinary.encode(item.orderId()), UuidBinary.encode(item.productId()),
                     UuidBinary.encode(item.skuId()), UuidBinary.encode(item.shopId()), item.titleSnapshot(),
                     item.variantLabelSnapshot(), item.sellerSkuSnapshot(), item.unitPrice(), item.quantity(),
-                    item.lineTotal(), item.taxRateBps(), item.taxAmount(), item.discountAllocated(), Timestamp.from(order.createdAt()));
+                    item.lineTotal(), item.taxRateBps(), item.taxAmount(), item.discountAllocated(),
+                    item.weightGram(), item.lengthMm(), item.widthMm(), item.heightMm(),
+                    Timestamp.from(order.createdAt()));
         }
         for (var voucher : graph.vouchers()) {
             jdbc.update("INSERT INTO order_vouchers (id, order_id, voucher_id, scope, code_snapshot, discount_amount, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?)",

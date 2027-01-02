@@ -81,9 +81,11 @@ public class InternalOrderService {
         JsonNode children = root.path("orders");
         if (!children.isArray() || children.isEmpty()) throw invalid("orders không được rỗng");
         List<Map<String, Object>> summary = new ArrayList<>();
+        java.util.Set<UUID> seenOrderIds = new java.util.HashSet<>();
         for (JsonNode child : children) {
             if (!child.isObject()) throw invalid("order không hợp lệ");
             UUID orderId = uuid7(child, "order_id");
+            if (!seenOrderIds.add(orderId)) throw invalid("Trùng order_id trong checkout_group_id: " + orderId);
             UUID reservationId = uuid(child, "reservation_id");
             JsonNode shop = child.path("shop");
             UUID shopId = uuid(shop, "shop_id");
@@ -105,12 +107,18 @@ public class InternalOrderService {
             if (!itemNodes.isArray() || itemNodes.isEmpty()) throw invalid("items không được rỗng");
             List<OrderItem> items = new ArrayList<>();
             for (JsonNode item : itemNodes) {
-                items.add(new OrderItem(uuid7(item, "order_item_id"), orderId, uuid(item, "product_id"),
-                        uuid(item, "sku_id"), shopId, required(item, "title_snapshot"),
-                        optional(item, "variant_label_snapshot"), optional(item, "seller_sku_snapshot"),
-                        number(item, "unit_price"), Math.toIntExact(number(item, "quantity")), number(item, "line_total"),
-                        Math.toIntExact(number(item, "tax_rate_bps")), number(item, "tax_amount"),
-                        number(item, "discount_allocated")));
+                try {
+                    items.add(new OrderItem(uuid7(item, "order_item_id"), orderId, uuid(item, "product_id"),
+                            uuid(item, "sku_id"), shopId, required(item, "title_snapshot"),
+                            optional(item, "variant_label_snapshot"), optional(item, "seller_sku_snapshot"),
+                            number(item, "unit_price"), Math.toIntExact(number(item, "quantity")), number(item, "line_total"),
+                            Math.toIntExact(number(item, "tax_rate_bps")), number(item, "tax_amount"),
+                            number(item, "discount_allocated"),
+                            optionalInt(item, "weight_gram", 0, 1_000_000),
+                            optionalInt(item, "length_mm", 1, 10_000),
+                            optionalInt(item, "width_mm", 1, 10_000),
+                            optionalInt(item, "height_mm", 1, 10_000)));
+                } catch (IllegalArgumentException ex) { throw invalid(ex.getMessage()); }
             }
             JsonNode voucherNodes = child.path("applied_vouchers");
             if (!voucherNodes.isArray()) throw invalid("applied_vouchers phải là array");
@@ -181,10 +189,25 @@ public class InternalOrderService {
 
     public Map<String, Object> findGroup(UUID groupId) {
         UuidV7.require(groupId, "checkout_group_id");
-        var found = jdbc.query("SELECT id,order_number,status,payment_status FROM orders WHERE checkout_group_id=? ORDER BY created_at,id",
-                (rs, n) -> Map.of("order_id", UuidBinary.decode(rs.getBytes("id")).toString(),
-                        "order_number", rs.getString("order_number"), "status", rs.getString("status"),
-                        "payment_status", rs.getString("payment_status")), UuidBinary.encode(groupId));
+        var found = jdbc.query(
+                "SELECT id,order_number,status,payment_status,subtotal,shipping_fee,freeship_discount,discount,grand_total "
+                        + "FROM orders WHERE checkout_group_id=? ORDER BY created_at,id",
+                (rs, n) -> {
+                    Map<String, Object> item = new LinkedHashMap<>();
+                    long shippingFee = rs.getLong("shipping_fee");
+                    long freeshipDiscount = rs.getLong("freeship_discount");
+                    item.put("order_id", UuidBinary.decode(rs.getBytes("id")).toString());
+                    item.put("order_number", rs.getString("order_number"));
+                    item.put("status", rs.getString("status"));
+                    item.put("payment_status", rs.getString("payment_status"));
+                    item.put("subtotal", rs.getLong("subtotal"));
+                    item.put("shipping_fee", shippingFee);
+                    item.put("freeship_discount", freeshipDiscount);
+                    item.put("net_shipping_fee", shippingFee - freeshipDiscount);
+                    item.put("discount", rs.getLong("discount"));
+                    item.put("grand_total", rs.getLong("grand_total"));
+                    return item;
+                }, UuidBinary.encode(groupId));
         Map<String, Object> data = new LinkedHashMap<>();
         data.put("checkout_group_id", groupId.toString());
         data.put("orders", found);
@@ -250,6 +273,14 @@ public class InternalOrderService {
         JsonNode value = node.path(field);
         if (!value.isIntegralNumber() || !value.canConvertToLong()) throw invalid("Sai số nguyên " + field);
         return value.longValue();
+    }
+    private static Integer optionalInt(JsonNode node, String field, int min, int max) {
+        JsonNode value = node.path(field);
+        if (value.isMissingNode() || value.isNull()) return null;
+        if (!value.isIntegralNumber() || !value.canConvertToInt()) throw invalid("Sai số nguyên " + field);
+        int parsed = value.intValue();
+        if (parsed < min || parsed > max) throw invalid("Giá trị " + field + " nằm ngoài phạm vi hợp lệ");
+        return parsed;
     }
     private static Instant instant(JsonNode node, String field) {
         try { return Instant.parse(required(node, field)); }

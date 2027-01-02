@@ -47,6 +47,28 @@ class OrderAggregateTest {
                 () -> new OrderAggregate(badGroup, List.of(item(orderId, shopId, 1000)), vouchers(), invoice(910)));
     }
 
+    @Test void itemShippingDimensionsValidateBoundsAndCompleteness() {
+        var valid = new OrderItem(UuidV7.generate(), orderId, UuidV7.generate(), UuidV7.generate(), shopId,
+                "Box", null, null, 1000, 1, 1000, 500, 50, 100, 450, 200, 150, 80);
+        assertEquals(450, valid.weightGram());
+        assertEquals(200, valid.lengthMm());
+
+        var zeroWeight = new OrderItem(UuidV7.generate(), orderId, UuidV7.generate(), UuidV7.generate(), shopId,
+                "Digital", null, null, 1000, 1, 1000, 500, 50, 100, 0, null, null, null);
+        assertEquals(0, zeroWeight.weightGram());
+        assertNull(zeroWeight.lengthMm());
+
+        assertThrows(IllegalArgumentException.class,
+                () -> new OrderItem(UuidV7.generate(), orderId, UuidV7.generate(), UuidV7.generate(), shopId,
+                        "Neg", null, null, 1000, 1, 1000, 500, 50, 100, -1, null, null, null));
+        assertThrows(IllegalArgumentException.class,
+                () -> new OrderItem(UuidV7.generate(), orderId, UuidV7.generate(), UuidV7.generate(), shopId,
+                        "Partial", null, null, 1000, 1, 1000, 500, 50, 100, 500, 200, null, 100));
+        assertThrows(IllegalArgumentException.class,
+                () -> new OrderItem(UuidV7.generate(), orderId, UuidV7.generate(), UuidV7.generate(), shopId,
+                        "ZeroDim", null, null, 1000, 1, 1000, 500, 50, 100, 500, 0, 100, 100));
+    }
+
     private OrderAggregate graph(OrderItem item, List<OrderVoucher> vouchers, Invoice invoice) {
         return new OrderAggregate(snapshot(orderId, UuidV7.generate()), List.of(item), vouchers, invoice);
     }

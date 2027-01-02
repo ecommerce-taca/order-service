@@ -15,6 +15,8 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.slf4j.MDC;
 import org.springframework.http.HttpStatus;
 import org.springframework.jdbc.core.JdbcTemplate;
@@ -26,6 +28,7 @@ import tools.jackson.databind.ObjectMapper;
 
 @Service
 public class FulfillmentService {
+    private static final Logger log = LoggerFactory.getLogger(FulfillmentService.class);
     private final OrderRepository orders;
     private final JdbcTemplate jdbc;
     private final ShippingClient shipping;
@@ -70,8 +73,8 @@ public class FulfillmentService {
         if (carrier == null || carrier.isBlank() || key == null || key.isBlank() || key.length() > 128)
             throw error("ORDER_INVALID_INPUT", HttpStatus.BAD_REQUEST, "Carrier hoặc Idempotency-Key không hợp lệ");
         OrderSnapshot order = owned(id, shops);
-        var existing = jdbc.query("SELECT idempotency_key,carrier,order_version,request_snapshot,status FROM shipment_create_intents WHERE order_id=?",
-                (rs, n) -> new Intent(rs.getString(1), rs.getString(2), rs.getLong(3), rs.getString(4), rs.getString(5)),
+        var existing = jdbc.query("SELECT idempotency_key,carrier,order_version,request_snapshot,status,last_error FROM shipment_create_intents WHERE order_id=?",
+                (rs, n) -> new Intent(rs.getString(1), rs.getString(2), rs.getLong(3), rs.getString(4), rs.getString(5), rs.getString(6)),
                 UuidBinary.encode(id));
         if (!existing.isEmpty()) {
             Intent intent = existing.getFirst();
@@ -79,6 +82,13 @@ public class FulfillmentService {
                 throw error("ORDER_IDEMPOTENCY_CONFLICT", HttpStatus.CONFLICT, "Shipment request đã khác");
             if (order.status() == OrderStatus.SHIPPED || order.status() == OrderStatus.DELIVERED)
                 return completed(id, intent.version());
+            if ("FAILED".equals(intent.status())) {
+                String code = extractErrorCode(intent.lastError());
+                throw error(code, HttpStatus.BAD_REQUEST,
+                        intent.lastError() == null || intent.lastError().isBlank()
+                                ? "Shipment creation failed permanently"
+                                : intent.lastError());
+            }
             if (order.status() != OrderStatus.PROCESSING) throw error("ORDER_STATE_INVALID", HttpStatus.CONFLICT, "Order status changed");
             try { return reconcile(id, key, intent.body()); }
             catch (OrderRequestException ex) {
@@ -134,7 +144,7 @@ public class FulfillmentService {
         String carrier = data.path("carrier").asText();
         if (tracking.isBlank() || !id.toString().equals(data.path("order_id").asText()))
             throw error("ORDER_DEPENDENCY_UNAVAILABLE", HttpStatus.SERVICE_UNAVAILABLE, "Shipment result thiếu tracking");
-        tx.executeWithoutResult(s -> {
+        boolean cancelledDuringReconcile = Boolean.TRUE.equals(tx.execute(s -> {
             jdbc.query("SELECT id FROM orders WHERE id=? FOR UPDATE",
                     (rs, n) -> UuidBinary.decode(rs.getBytes(1)), UuidBinary.encode(id));
             OrderSnapshot current = orders.findById(id).orElseThrow();
@@ -142,7 +152,15 @@ public class FulfillmentService {
                 UUID actual = jdbc.queryForObject("SELECT shipment_id FROM orders WHERE id=?",
                         (rs, n) -> UuidBinary.decode(rs.getBytes(1)), UuidBinary.encode(id));
                 if (!shipmentId.equals(actual)) throw error("ORDER_IDEMPOTENCY_CONFLICT", HttpStatus.CONFLICT, "Shipment khác đơn đã lưu");
-                return;
+                return false;
+            }
+            if (current.status() == OrderStatus.CANCELLED) {
+                jdbc.update("UPDATE shipment_create_intents SET status='FAILED',shipment_id=?,response_snapshot=?,"
+                                + "last_error='ORDER_CANCELLED',next_reconcile_at=NULL,updated_at=NOW(6) "
+                                + "WHERE order_id=? AND (status='PENDING_RECONCILIATION' "
+                                + "OR (status='FAILED' AND last_error='ORDER_CANCELLED'))",
+                        UuidBinary.encode(shipmentId), data.toString(), UuidBinary.encode(id));
+                return true;
             }
             if (current.status() != OrderStatus.PROCESSING) throw error("ORDER_STATE_INVALID", HttpStatus.CONFLICT, "Order status changed");
             Instant now = Instant.now();
@@ -156,7 +174,11 @@ public class FulfillmentService {
                     UuidBinary.encode(shipmentId), data.path("status").asText(), carrier, tracking, UuidBinary.encode(id));
             jdbc.update("UPDATE shipment_create_intents SET status='COMPLETED',shipment_id=?,response_snapshot=?,updated_at=NOW(6) WHERE order_id=?",
                     UuidBinary.encode(shipmentId), data.toString(), UuidBinary.encode(id));
-        });
+            return false;
+        }));
+        if (cancelledDuringReconcile) {
+            throw error("ORDER_STATE_INVALID", HttpStatus.CONFLICT, "Order was cancelled before shipment completed");
+        }
         Long originalVersion = jdbc.queryForObject("SELECT order_version FROM shipment_create_intents WHERE order_id=?",
                 Long.class, UuidBinary.encode(id));
         return new ShipResult(200, Map.of("order_id", id.toString(), "status", "SHIPPED",
@@ -168,9 +190,42 @@ public class FulfillmentService {
                 "version", orders.findById(id).orElseThrow().version()));
     }
     private void discardUnavailableCarrier(UUID id, String key, OrderRequestException ex) {
-        if ("SHIPMENT_CARRIER_UNAVAILABLE_FOR_ORDER".equals(ex.code()))
+        if ("SHIPMENT_CARRIER_UNAVAILABLE_FOR_ORDER".equals(ex.code())) {
             jdbc.update("DELETE FROM shipment_create_intents WHERE order_id=? AND idempotency_key=? AND status='PENDING_RECONCILIATION'",
                     UuidBinary.encode(id), key);
+            return;
+        }
+        if (isRetryableCreateError(ex)) {
+            return;
+        }
+        String reason = ex.getMessage() == null || ex.getMessage().isBlank()
+                ? ex.code()
+                : ex.code() + ": " + ex.getMessage();
+        if (reason.length() > 1024) reason = reason.substring(0, 1024);
+        int updated = jdbc.update(
+                "UPDATE shipment_create_intents SET status='FAILED',last_error=?,next_reconcile_at=NULL,updated_at=NOW(6) "
+                        + "WHERE order_id=? AND idempotency_key=? AND status='PENDING_RECONCILIATION'",
+                reason, UuidBinary.encode(id), key);
+        if (updated == 0) {
+            log.warn("Shipment intent terminal failure transition matched 0 rows: order_id={}, key={}, code={}",
+                    id, key, ex.code());
+        }
+    }
+    static boolean isRetryableCreateError(OrderRequestException ex) {
+        if ("ORDER_DEPENDENCY_UNAVAILABLE".equals(ex.code()) || "SHIPMENT_CARRIER_TIMEOUT".equals(ex.code())) {
+            return true;
+        }
+        HttpStatus status = ex.status();
+        return status.is5xxServerError()
+                || status == HttpStatus.REQUEST_TIMEOUT
+                || status == HttpStatus.TOO_EARLY
+                || status == HttpStatus.TOO_MANY_REQUESTS;
+    }
+    private static String extractErrorCode(String lastError) {
+        if (lastError == null || lastError.isBlank()) return "SHIPMENT_CREATE_FAILED";
+        int colon = lastError.indexOf(':');
+        String candidate = (colon > 0 ? lastError.substring(0, colon) : lastError).trim();
+        return candidate.matches("[A-Z0-9_]{3,64}") ? candidate : "SHIPMENT_CREATE_FAILED";
     }
     private ShipResult completed(UUID id, long originalVersion) {
         var row = jdbc.queryForMap("SELECT shipment_id,carrier,tracking_code FROM orders WHERE id=?", UuidBinary.encode(id));
@@ -184,10 +239,23 @@ public class FulfillmentService {
                 Integer.class, UuidBinary.encode(id)); return count != null && count > 0;
     }
     private List<Map<String, Object>> shipmentItems(UUID id) {
-        return jdbc.query("SELECT sku_id,product_id,title_snapshot,quantity FROM order_items WHERE order_id=? ORDER BY id",
-                (rs, n) -> Map.of("sku_id", UuidBinary.decode(rs.getBytes(1)).toString(),
-                        "product_id", UuidBinary.decode(rs.getBytes(2)).toString(), "title", rs.getString(3),
-                        "quantity", rs.getInt(4)), UuidBinary.encode(id));
+        return jdbc.query("SELECT sku_id,product_id,title_snapshot,quantity,weight_gram,length_mm,width_mm,height_mm FROM order_items WHERE order_id=? ORDER BY id",
+                (rs, n) -> {
+                    Map<String, Object> item = new LinkedHashMap<>();
+                    item.put("sku_id", UuidBinary.decode(rs.getBytes(1)).toString());
+                    item.put("product_id", UuidBinary.decode(rs.getBytes(2)).toString());
+                    item.put("title", rs.getString(3));
+                    item.put("quantity", rs.getInt(4));
+                    Integer weightGram = rs.getObject(5, Integer.class);
+                    Integer lengthMm = rs.getObject(6, Integer.class);
+                    Integer widthMm = rs.getObject(7, Integer.class);
+                    Integer heightMm = rs.getObject(8, Integer.class);
+                    if (weightGram != null) item.put("weight_gram", weightGram);
+                    if (lengthMm != null) item.put("length_mm", lengthMm);
+                    if (widthMm != null) item.put("width_mm", widthMm);
+                    if (heightMm != null) item.put("height_mm", heightMm);
+                    return item;
+                }, UuidBinary.encode(id));
     }
     private OrderSnapshot owned(UUID id, List<UUID> shops) {
         OrderSnapshot order = orders.findById(id).orElseThrow(() -> error("ORDER_NOT_FOUND", HttpStatus.NOT_FOUND, "Không tìm thấy đơn"));
@@ -202,5 +270,5 @@ public class FulfillmentService {
         return new OrderRequestException(code, status, message);
     }
     public record ShipResult(int httpStatus, Map<String, Object> data) { }
-    private record Intent(String key, String carrier, long version, String body, String status) { }
+    private record Intent(String key, String carrier, long version, String body, String status, String lastError) { }
 }

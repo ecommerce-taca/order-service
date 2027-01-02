@@ -74,17 +74,24 @@ public class OrderCancellationService {
         // Lock order invariant: orders (ORDER BY id) -> voucher_recalc_requests (ORDER BY order_id).
         jdbc.query("SELECT id FROM orders WHERE checkout_group_id=? ORDER BY id FOR UPDATE",
                 (rs, row) -> UuidBinary.decode(rs.getBytes(1)), UuidBinary.encode(order.checkoutGroupId()));
+        var shipmentRows = jdbc.query("SELECT shipment_id FROM orders WHERE id=?", (rs, row) -> {
+            byte[] bytes = rs.getBytes(1); return bytes == null ? null : UuidBinary.decode(bytes);
+        }, UuidBinary.encode(orderId));
+        UUID shipmentId = shipmentRows.isEmpty() ? null : shipmentRows.getFirst();
         try {
             orders.transition(orderId, version, order.status(), OrderStatus.CANCELLED, now,
                     new OrderHistory(UuidV7.generate(), orderId, OrderHistory.Type.STATUS_CHANGED, order.status(),
                             OrderStatus.CANCELLED, seller ? OrderHistory.Source.SELLER : OrderHistory.Source.ORDER,
                             json.writeValueAsString(Map.of("reason", source, "detail", reason)), now),
                     new OutboxEvent(UuidV7.generate(), "ORDER", orderId, "order.cancelled", 1,
-                            OrderEventPayloads.cancelled(json, order, source, now), now));
+                            OrderEventPayloads.cancelled(json, order, source, now, shipmentId), now));
         } catch (IllegalStateException ex) {
             throw error("ORDER_VERSION_CONFLICT", HttpStatus.CONFLICT, "Version đã thay đổi");
         }
         jdbc.update("UPDATE orders SET cancellation_reason=? WHERE id=?", source, UuidBinary.encode(orderId));
+        jdbc.update("UPDATE shipment_create_intents SET status='FAILED',last_error='ORDER_CANCELLED',next_reconcile_at=NULL,updated_at=? "
+                        + "WHERE order_id=? AND status='PENDING_RECONCILIATION'",
+                Timestamp.from(now), UuidBinary.encode(orderId));
         boolean groupCompensated = "VNPAY".equals(order.paymentMethod()) && order.status() == OrderStatus.PENDING_PAYMENT;
         if (groupCompensated)
             compensation.cancelGroup(order.checkoutGroupId(), source, null, orderId);
@@ -99,13 +106,10 @@ public class OrderCancellationService {
         UUID payment = paymentRows.isEmpty() ? null : paymentRows.getFirst();
         if (order.paymentStatus() == com.taca.order.domain.PaymentStatus.SUCCESS) {
             if (payment == null) throw new IllegalStateException("Captured payment ID missing");
-            jdbc.update("INSERT INTO payment_refund_intents (order_id,payment_id,idempotency_key,amount,reason,status,created_at,updated_at) "
-                            + "VALUES (?,?,?,?,?,'PENDING',?,?)",
-                    UuidBinary.encode(orderId), UuidBinary.encode(payment), "refund-cancel-" + orderId,
-                    order.amounts().grandTotal(), source, Timestamp.from(now), Timestamp.from(now));
+            ensureCancelRefundIntent(orderId, order.checkoutGroupId(), payment, order.amounts().grandTotal(), source, now);
         }
         if ("COD".equals(order.paymentMethod()) && payment != null) {
-            jdbc.update("INSERT INTO payment_cod_order_void_intents (order_id,payment_id,idempotency_key,status,created_at,updated_at) "
+            jdbc.update("INSERT IGNORE INTO payment_cod_order_void_intents (order_id,payment_id,idempotency_key,status,created_at,updated_at) "
                             + "VALUES (?,?,?,'PENDING',?,?)", UuidBinary.encode(orderId), UuidBinary.encode(payment),
                     "cod-order-void-" + orderId, Timestamp.from(now), Timestamp.from(now));
         }
@@ -121,6 +125,50 @@ public class OrderCancellationService {
                 String.class, key);
     }
 
+    private void ensureCancelRefundIntent(UUID orderId, UUID groupId, UUID payment, long orderTotal,
+                                          String source, Instant now) {
+        String cancelKey = "refund-cancel-" + orderId;
+        var existing = jdbc.query(
+                "SELECT payment_id,idempotency_key,amount FROM payment_refund_intents WHERE order_id=? FOR UPDATE",
+                (rs, row) -> new RefundIntentSummary(UuidBinary.decode(rs.getBytes(1)), rs.getString(2), rs.getLong(3)),
+                UuidBinary.encode(orderId)).stream().findFirst();
+        Long groupTotal = jdbc.queryForObject("SELECT SUM(grand_total) FROM orders WHERE checkout_group_id=?",
+                Long.class, UuidBinary.encode(groupId));
+        var groupIntents = jdbc.query(
+                "SELECT payment_id,idempotency_key,amount FROM payment_refund_intents WHERE payment_id=? FOR UPDATE",
+                (rs, row) -> new RefundIntentSummary(UuidBinary.decode(rs.getBytes(1)), rs.getString(2), rs.getLong(3)),
+                UuidBinary.encode(payment));
+        long requestedSoFar = groupIntents.stream().mapToLong(RefundIntentSummary::amount).reduce(0L, Math::addExact);
+        boolean coveredByGroupRefund = groupTotal != null && requestedSoFar == groupTotal
+                && groupIntents.stream().anyMatch(r -> OrderCompensation.isGroupRefundKey(r.key(), payment, groupId));
+
+        if (existing.isPresent()) {
+            var intent = existing.get();
+            if (!intent.paymentId().equals(payment)) {
+                throw new IllegalStateException("Conflicting refund intent payment_id for order " + orderId);
+            }
+            if (cancelKey.equals(intent.key()) && intent.amount() == orderTotal) {
+                return;
+            }
+            if (OrderCompensation.isGroupRefundKey(intent.key(), payment, groupId)
+                    && coveredByGroupRefund
+                    && intent.amount() >= orderTotal) {
+                return;
+            }
+            throw new IllegalStateException("Conflicting refund intent for order " + orderId);
+        }
+        if (coveredByGroupRefund) {
+            return;
+        }
+        if (groupTotal != null && requestedSoFar + orderTotal > groupTotal) {
+            throw new IllegalStateException("Refund intents exceed captured amount for payment " + payment);
+        }
+        jdbc.update("INSERT INTO payment_refund_intents (order_id,payment_id,idempotency_key,amount,reason,status,created_at,updated_at) "
+                        + "VALUES (?,?,?,?,?,'PENDING',?,?)",
+                UuidBinary.encode(orderId), UuidBinary.encode(payment), cancelKey,
+                orderTotal, source, Timestamp.from(now), Timestamp.from(now));
+    }
+
     private static String sha256(String input) {
         try { return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(input.getBytes(StandardCharsets.UTF_8))); }
         catch (java.security.NoSuchAlgorithmException ex) { throw new IllegalStateException(ex); }
@@ -129,4 +177,5 @@ public class OrderCancellationService {
         return new OrderRequestException(code, status, message);
     }
     private record Idempotency(byte[] actor, String hash, String response) { }
+    private record RefundIntentSummary(UUID paymentId, String key, long amount) { }
 }

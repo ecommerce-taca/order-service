@@ -172,11 +172,24 @@ public class OrderCompensation {
                 UuidBinary.encode(orderId), UuidBinary.encode(paymentId), "cod-order-void-" + orderId);
     }
 
+    public static boolean isGroupRefundKey(String key, UUID paymentId, UUID groupId) {
+        return ("refund-" + paymentId).equals(key) || ("refund-group-" + groupId).equals(key);
+    }
+
     @Transactional
     public void scheduleRefund(UUID groupId, UUID ownerOrderId, UUID paymentId, String reason) {
+        // Lock order invariant: orders (ORDER BY id) -> payment_refund_intents.
+        jdbc.query("SELECT id FROM orders WHERE checkout_group_id=? ORDER BY id FOR UPDATE",
+                (rs, row) -> UuidBinary.decode(rs.getBytes(1)), UuidBinary.encode(groupId));
         Long amount = jdbc.queryForObject("SELECT SUM(grand_total) FROM orders WHERE checkout_group_id=?",
                 Long.class, UuidBinary.encode(groupId));
         if (amount == null || amount <= 0) throw new IllegalStateException("Refund amount missing");
+        Long foreignPayment = jdbc.queryForObject(
+                "SELECT COUNT(*) FROM payment_refund_intents r JOIN orders o ON o.id=r.order_id "
+                        + "WHERE o.checkout_group_id=? AND r.payment_id<>?",
+                Long.class, UuidBinary.encode(groupId), UuidBinary.encode(paymentId));
+        if (foreignPayment == null || foreignPayment != 0)
+            throw new IllegalStateException("Conflicting refund intent payment_id for checkout group " + groupId);
         Long alreadyRequested = jdbc.queryForObject("SELECT COALESCE(SUM(amount),0) FROM payment_refund_intents "
                 + "WHERE payment_id=?", Long.class, UuidBinary.encode(paymentId));
         if (alreadyRequested != null) amount -= alreadyRequested;
