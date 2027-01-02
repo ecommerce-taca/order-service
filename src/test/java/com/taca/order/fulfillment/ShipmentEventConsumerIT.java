@@ -16,6 +16,7 @@ import com.taca.order.domain.OrderVoucher;
 import com.taca.order.domain.OutboxEvent;
 import com.taca.order.domain.PaymentStatus;
 import com.taca.order.domain.UuidV7;
+import com.taca.order.internal.OrderRequestException;
 import com.taca.order.persistence.OrderRepository;
 import com.taca.order.persistence.UuidBinary;
 import java.sql.Timestamp;
@@ -76,6 +77,7 @@ class ShipmentEventConsumerIT {
     @Autowired ObjectMapper json;
     @Autowired TransactionTemplate tx;
     @Autowired ShipmentEventConsumer consumer;
+    @Autowired DeliveryConfirmationService confirmations;
 
     @Test
     void deliveredDuplicatesAndLateEventsThroughKafkaAreIdempotentAndNeverRegress() throws Exception {
@@ -85,6 +87,11 @@ class ShipmentEventConsumerIT {
         String shp = ShipmentIdCodec.format(shipmentId);
         Instant firstDeliveredAt = Instant.parse("2026-12-20T10:00:00Z");
 
+        assertEquals("ORDER_NOT_FOUND", assertThrows(OrderRequestException.class,
+                () -> confirmations.confirmByBuyer(orderId, UUID.randomUUID())).code());
+        assertEquals("ORDER_DELIVERY_NOT_READY", assertThrows(OrderRequestException.class,
+                () -> confirmations.confirmByBuyer(orderId, order.buyerUserId())).code());
+
         // Out-of-order: shipment.delivered arrives BEFORE shipment.created while Order is still PROCESSING.
         UUID firstEventId = UUID.randomUUID();
         String deliveredEvent = eventJson(firstEventId, "shipment.delivered", order, shp,
@@ -92,12 +99,13 @@ class ShipmentEventConsumerIT {
         publish(orderId, deliveredEvent);
 
         await(() -> isProcessed(firstEventId));
-        assertEquals(OrderStatus.DELIVERED, orders.findById(orderId).orElseThrow().status());
+        assertEquals(OrderStatus.SHIPPED, orders.findById(orderId).orElseThrow().status());
         assertEquals(1, countOutbox(orderId, "order.shipped"));
-        assertEquals(1, countOutbox(orderId, "order.delivered"));
+        assertEquals(0, countOutbox(orderId, "order.delivered"));
         assertEquals("DELIVERED", shipmentStatus(orderId));
         assertEquals("COMPLETED", intentStatus(orderId));
-        assertEquals(firstDeliveredAt, deliveredAt(orderId));
+        assertEquals(firstDeliveredAt, shipmentDeliveredAt(orderId));
+        assertNull(deliveredAt(orderId));
 
         // Duplicate delivery with SAME event_id.
         publish(orderId, deliveredEvent);
@@ -119,15 +127,21 @@ class ShipmentEventConsumerIT {
         await(() -> isProcessed(dupDifferentId) && isProcessed(lateCreated)
                 && isProcessed(lateInTransit) && isProcessed(lateFailed));
 
-        assertEquals(OrderStatus.DELIVERED, orders.findById(orderId).orElseThrow().status());
+        assertEquals(OrderStatus.SHIPPED, orders.findById(orderId).orElseThrow().status());
         assertEquals("DELIVERED", shipmentStatus(orderId));
-        assertEquals(firstDeliveredAt, deliveredAt(orderId));
+        assertEquals(firstDeliveredAt, shipmentDeliveredAt(orderId));
         assertEquals(1, countOutbox(orderId, "order.shipped"));
-        assertEquals(1, countOutbox(orderId, "order.delivered"));
+        assertEquals(0, countOutbox(orderId, "order.delivered"));
         assertEquals(0, orders.findHistory(orderId).stream()
                 .filter(h -> h.type() == OrderHistory.Type.DELIVERY_FAILED).count());
+        assertFalse(confirmations.confirmAfterDeadline(orderId, firstDeliveredAt.plusSeconds(7 * 86400 - 1)));
+        confirmations.confirmByBuyer(orderId, order.buyerUserId());
+        confirmations.confirmByBuyer(orderId, order.buyerUserId());
+        assertEquals(OrderStatus.DELIVERED, orders.findById(orderId).orElseThrow().status());
+        assertEquals(1, countOutbox(orderId, "order.delivered"));
         assertEquals(1, orders.findHistory(orderId).stream()
                 .filter(h -> h.type() == OrderHistory.Type.STATUS_CHANGED && h.toStatus() == OrderStatus.DELIVERED).count());
+        assertEquals(OrderHistory.Source.BUYER, orders.findHistory(orderId).getLast().source());
     }
 
     @Test
@@ -266,12 +280,17 @@ class ShipmentEventConsumerIT {
         }
 
         assertTrue(isProcessed(eventId));
-        assertEquals(OrderStatus.DELIVERED, orders.findById(orderId).orElseThrow().status());
+        assertEquals(OrderStatus.SHIPPED, orders.findById(orderId).orElseThrow().status());
         assertEquals("DELIVERED", shipmentStatus(orderId));
-        assertEquals(at, deliveredAt(orderId));
+        assertEquals(at, shipmentDeliveredAt(orderId));
         assertEquals("COMPLETED", intentStatus(orderId));
         assertEquals(1, countOutbox(orderId, "order.shipped"));
+        assertEquals(0, countOutbox(orderId, "order.delivered"));
+        assertTrue(confirmations.confirmAfterDeadline(orderId, at.plusSeconds(7 * 86400)));
+        assertFalse(confirmations.confirmAfterDeadline(orderId, at.plusSeconds(7 * 86400)));
+        assertEquals(OrderStatus.DELIVERED, orders.findById(orderId).orElseThrow().status());
         assertEquals(1, countOutbox(orderId, "order.delivered"));
+        assertEquals(OrderHistory.Source.SYSTEM, orders.findHistory(orderId).getLast().source());
     }
 
     private OrderSnapshot saveOrder(OrderStatus targetStatus, boolean createIntent) {
@@ -359,6 +378,12 @@ class ShipmentEventConsumerIT {
 
     private Instant deliveredAt(UUID orderId) {
         Timestamp ts = jdbc.queryForObject("SELECT delivered_at FROM orders WHERE id=?",
+                Timestamp.class, UuidBinary.encode(orderId));
+        return ts == null ? null : ts.toInstant();
+    }
+
+    private Instant shipmentDeliveredAt(UUID orderId) {
+        Timestamp ts = jdbc.queryForObject("SELECT shipment_delivered_at FROM orders WHERE id=?",
                 Timestamp.class, UuidBinary.encode(orderId));
         return ts == null ? null : ts.toInstant();
     }

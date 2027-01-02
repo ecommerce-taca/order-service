@@ -88,7 +88,9 @@ public class OrderReadService {
         Map<String, Object> shipment = new LinkedHashMap<>();
         shipment.put("status", row.get("shipment_status") == null ? "NOT_CREATED" : row.get("shipment_status"));
         shipment.put("carrier", row.get("carrier")); shipment.put("tracking_code", row.get("tracking_code"));
+        shipment.put("delivered_at", row.get("shipment_delivered_at"));
         data.put("shipment", shipment);
+        data.put("delivered_at", row.get("delivered_at"));
         Map<String, Object> amounts = new LinkedHashMap<>();
         for (String key : List.of("subtotal", "shop_discount", "platform_discount", "shipping_fee", "freeship_discount",
                 "discount", "tax", "grand_total")) amounts.put(key, row.get(key));

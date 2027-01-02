@@ -89,7 +89,12 @@ public class PaymentEventConsumer {
             var order = orders.findById(orderId).orElseThrow();
             if ("payment.cod_order_captured".equals(type)) {
                 long captured = event.path("capturedAmount").path("amount").asLong(-1);
-                if (order.status() != OrderStatus.DELIVERED || captured != order.amounts().grandTotal())
+                boolean carrierDelivered = order.status() == OrderStatus.SHIPPED && Integer.valueOf(1).equals(
+                        jdbc.queryForObject("SELECT COUNT(*) FROM orders WHERE id=? AND shipment_status='DELIVERED' "
+                                        + "AND shipment_delivered_at IS NOT NULL",
+                                Integer.class, UuidBinary.encode(orderId)));
+                if (!(order.status() == OrderStatus.DELIVERED || carrierDelivered)
+                        || captured != order.amounts().grandTotal())
                     throw new IllegalStateException("COD capture status or amount mismatch");
                 jdbc.update("UPDATE orders SET payment_status='SUCCESS',updated_at=NOW(6) WHERE id=? AND payment_id=?",
                         UuidBinary.encode(orderId), UuidBinary.encode(paymentId));

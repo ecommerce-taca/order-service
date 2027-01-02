@@ -72,6 +72,53 @@ class OrderRepositoryIntegrationTest {
     @Autowired OrderCompensation compensation;
     @Autowired com.taca.order.cancel.OrderCancellationService cancellationService;
     @Autowired com.taca.order.fulfillment.BulkAcceptService bulkAcceptService;
+    @Autowired com.taca.order.fulfillment.DeliveryConfirmationService deliveryConfirmations;
+
+    @Test void buyerConfirmationRequiresCarrierDeliveryAndIsIdempotent() throws Exception {
+        var graph = graph(); UUID id = graph.order().id();
+        repository.saveGraph(graph, history(graph, UuidV7.generate()), event(graph, UuidV7.generate(), "{}"), null);
+        jdbc.update("UPDATE orders SET status='SHIPPED' WHERE id=?", UuidBinary.encode(id));
+        String path = "/orders/" + id + "/confirm-delivery";
+        mockMvc.perform(post(path)).andExpect(status().isUnauthorized());
+        mockMvc.perform(post(path).header("X-User-ID", UUID.randomUUID()))
+                .andExpect(status().isNotFound());
+        mockMvc.perform(post(path).header("X-User-ID", graph.order().buyerUserId()))
+                .andExpect(status().isConflict());
+        jdbc.update("UPDATE orders SET shipment_status='DELIVERED',shipment_delivered_at=NOW(6) WHERE id=?",
+                UuidBinary.encode(id));
+        mockMvc.perform(post(path).header("X-User-ID", graph.order().buyerUserId()))
+                .andExpect(status().isOk());
+        mockMvc.perform(post(path).header("X-User-ID", graph.order().buyerUserId()))
+                .andExpect(status().isOk());
+        assertEquals(OrderStatus.DELIVERED, repository.findById(id).orElseThrow().status());
+        assertEquals(1, jdbc.queryForObject("SELECT COUNT(*) FROM outbox_events WHERE aggregate_id=? AND event_type='order.delivered'",
+                Integer.class, UuidBinary.encode(id)));
+    }
+
+    @Test void codCaptureAcceptsCarrierDeliveryBeforeBuyerConfirmation() {
+        UUID group = UuidV7.generate(), orderId = UuidV7.generate(), paymentId = UUID.randomUUID();
+        internalController.create("test-token", group.toString(),
+                request(group, List.of(child(orderId, "COD")), "COD"));
+        jdbc.update("UPDATE payment_create_intents SET status='CREATED',payment_id=? WHERE checkout_group_id=?",
+                UuidBinary.encode(paymentId), UuidBinary.encode(group));
+        jdbc.update("UPDATE orders SET payment_id=?,status='SHIPPED' WHERE id=?",
+                UuidBinary.encode(paymentId), UuidBinary.encode(orderId));
+        long total = repository.findById(orderId).orElseThrow().amounts().grandTotal();
+        var record = new org.apache.kafka.clients.consumer.ConsumerRecord<String, String>(
+                "payment.events.v1", 0, 0, paymentId.toString(), json.writeValueAsString(Map.of(
+                "paymentId", Map.of("value", paymentId.toString()),
+                "orderId", Map.of("value", orderId.toString()),
+                "capturedAmount", Map.of("amount", total, "currency", "VND"),
+                "occurredAt", "2026-12-20T10:00:00Z")));
+        record.headers().add("event_id", UUID.randomUUID().toString().getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        record.headers().add("event_type", "payment.cod_order_captured".getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        assertThrows(IllegalStateException.class, () -> paymentEvents.receive(record));
+        jdbc.update("UPDATE orders SET shipment_status='DELIVERED',shipment_delivered_at=NOW(6) WHERE id=?",
+                UuidBinary.encode(orderId));
+        paymentEvents.receive(record);
+        assertEquals(OrderStatus.SHIPPED, repository.findById(orderId).orElseThrow().status());
+        assertEquals(PaymentStatus.SUCCESS, repository.findById(orderId).orElseThrow().paymentStatus());
+    }
 
     @Test void concurrentOutboxPublishersClaimAnEventOnce() throws Exception {
         var graph = graph(); UUID id = graph.order().id();
@@ -190,6 +237,8 @@ class OrderRepositoryIntegrationTest {
         var shipmentEvents = new com.taca.order.fulfillment.ShipmentEventConsumer(jdbc, repository, json);
         transactionTemplate.executeWithoutResult(s -> shipmentEvents.receive(event));
         transactionTemplate.executeWithoutResult(s -> shipmentEvents.receive(event));
+        assertEquals(OrderStatus.SHIPPED, repository.findById(id).orElseThrow().status());
+        deliveryConfirmations.confirmByBuyer(id, graph.order().buyerUserId());
         assertEquals(OrderStatus.DELIVERED, repository.findById(id).orElseThrow().status());
         assertEquals(1, jdbc.queryForObject("SELECT COUNT(*) FROM outbox_events WHERE aggregate_id=? AND event_type='order.delivered'",
                 Integer.class, UuidBinary.encode(id)));

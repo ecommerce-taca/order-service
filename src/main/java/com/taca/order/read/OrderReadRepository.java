@@ -138,6 +138,10 @@ public class OrderReadRepository {
         for (String key : List.of("subtotal", "shop_discount", "platform_discount", "shipping_fee", "freeship_discount",
                 "discount", "tax", "grand_total", "absorbed_amount", "version")) m.put(key, rs.getLong(key));
         m.put("created_at", time(rs, "created_at")); m.put("placed_at", time(rs, "placed_at"));
+        var shipmentDelivered = rs.getTimestamp("shipment_delivered_at");
+        m.put("shipment_delivered_at", shipmentDelivered == null ? null : shipmentDelivered.toInstant());
+        var delivered = rs.getTimestamp("delivered_at");
+        m.put("delivered_at", delivered == null ? null : delivered.toInstant());
         return m;
     }
 
