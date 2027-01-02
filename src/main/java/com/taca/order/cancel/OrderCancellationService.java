@@ -74,17 +74,24 @@ public class OrderCancellationService {
         // Lock order invariant: orders (ORDER BY id) -> voucher_recalc_requests (ORDER BY order_id).
         jdbc.query("SELECT id FROM orders WHERE checkout_group_id=? ORDER BY id FOR UPDATE",
                 (rs, row) -> UuidBinary.decode(rs.getBytes(1)), UuidBinary.encode(order.checkoutGroupId()));
+        var shipmentRows = jdbc.query("SELECT shipment_id FROM orders WHERE id=?", (rs, row) -> {
+            byte[] bytes = rs.getBytes(1); return bytes == null ? null : UuidBinary.decode(bytes);
+        }, UuidBinary.encode(orderId));
+        UUID shipmentId = shipmentRows.isEmpty() ? null : shipmentRows.getFirst();
         try {
             orders.transition(orderId, version, order.status(), OrderStatus.CANCELLED, now,
                     new OrderHistory(UuidV7.generate(), orderId, OrderHistory.Type.STATUS_CHANGED, order.status(),
                             OrderStatus.CANCELLED, seller ? OrderHistory.Source.SELLER : OrderHistory.Source.ORDER,
                             json.writeValueAsString(Map.of("reason", source, "detail", reason)), now),
                     new OutboxEvent(UuidV7.generate(), "ORDER", orderId, "order.cancelled", 1,
-                            OrderEventPayloads.cancelled(json, order, source, now), now));
+                            OrderEventPayloads.cancelled(json, order, source, now, shipmentId), now));
         } catch (IllegalStateException ex) {
             throw error("ORDER_VERSION_CONFLICT", HttpStatus.CONFLICT, "Version đã thay đổi");
         }
         jdbc.update("UPDATE orders SET cancellation_reason=? WHERE id=?", source, UuidBinary.encode(orderId));
+        jdbc.update("UPDATE shipment_create_intents SET status='FAILED',last_error='ORDER_CANCELLED',next_reconcile_at=NULL,updated_at=? "
+                        + "WHERE order_id=? AND status='PENDING_RECONCILIATION'",
+                Timestamp.from(now), UuidBinary.encode(orderId));
         boolean groupCompensated = "VNPAY".equals(order.paymentMethod()) && order.status() == OrderStatus.PENDING_PAYMENT;
         if (groupCompensated)
             compensation.cancelGroup(order.checkoutGroupId(), source, null, orderId);
@@ -102,7 +109,7 @@ public class OrderCancellationService {
             ensureCancelRefundIntent(orderId, order.checkoutGroupId(), payment, order.amounts().grandTotal(), source, now);
         }
         if ("COD".equals(order.paymentMethod()) && payment != null) {
-            jdbc.update("INSERT INTO payment_cod_order_void_intents (order_id,payment_id,idempotency_key,status,created_at,updated_at) "
+            jdbc.update("INSERT IGNORE INTO payment_cod_order_void_intents (order_id,payment_id,idempotency_key,status,created_at,updated_at) "
                             + "VALUES (?,?,?,'PENDING',?,?)", UuidBinary.encode(orderId), UuidBinary.encode(payment),
                     "cod-order-void-" + orderId, Timestamp.from(now), Timestamp.from(now));
         }

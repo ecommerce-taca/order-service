@@ -223,7 +223,7 @@ public class Phase3Worker {
         RefundIntent intent = row.get();
         try {
             if (intent.refundId() == null) {
-                JsonNode result = client.refund(intent.paymentId(), intent.amount(), intent.reason(), intent.key());
+                JsonNode result = client.refund(intent.paymentId(), orderId, intent.amount(), intent.reason(), intent.key());
                 if (!intent.paymentId().toString().equals(result.path("payment_id").asText())
                         || intent.amount() != result.path("amount").asLong(-1))
                     throw new IllegalStateException("Refund response mismatch");
@@ -256,6 +256,14 @@ public class Phase3Worker {
                     jdbc.update("UPDATE payment_refund_intents SET status='FAILED',last_error='REFUND_FAILED',updated_at=NOW(6) WHERE order_id=? AND status='REQUESTED'",
                             UuidBinary.encode(orderId));
                 } else retry("payment_refund_intents", "order_id", orderId);
+            }
+        } catch (OrderIntegrationClient.DependencyHttpException ex) {
+            if (intent.refundId() == null && ex.isPermanentClientError()) {
+                jdbc.update("UPDATE payment_refund_intents SET status='FAILED',last_error=?,next_attempt_at=NULL,updated_at=NOW(6) "
+                                + "WHERE order_id=? AND status='PENDING' AND refund_id IS NULL",
+                        "REFUND_REJECTED_HTTP_" + ex.statusCode(), UuidBinary.encode(orderId));
+            } else {
+                retry("payment_refund_intents", "order_id", orderId);
             }
         } catch (RuntimeException ex) {
             retry("payment_refund_intents", "order_id", orderId);

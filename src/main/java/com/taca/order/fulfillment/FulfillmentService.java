@@ -144,7 +144,7 @@ public class FulfillmentService {
         String carrier = data.path("carrier").asText();
         if (tracking.isBlank() || !id.toString().equals(data.path("order_id").asText()))
             throw error("ORDER_DEPENDENCY_UNAVAILABLE", HttpStatus.SERVICE_UNAVAILABLE, "Shipment result thiếu tracking");
-        tx.executeWithoutResult(s -> {
+        boolean cancelledDuringReconcile = Boolean.TRUE.equals(tx.execute(s -> {
             jdbc.query("SELECT id FROM orders WHERE id=? FOR UPDATE",
                     (rs, n) -> UuidBinary.decode(rs.getBytes(1)), UuidBinary.encode(id));
             OrderSnapshot current = orders.findById(id).orElseThrow();
@@ -152,7 +152,15 @@ public class FulfillmentService {
                 UUID actual = jdbc.queryForObject("SELECT shipment_id FROM orders WHERE id=?",
                         (rs, n) -> UuidBinary.decode(rs.getBytes(1)), UuidBinary.encode(id));
                 if (!shipmentId.equals(actual)) throw error("ORDER_IDEMPOTENCY_CONFLICT", HttpStatus.CONFLICT, "Shipment khác đơn đã lưu");
-                return;
+                return false;
+            }
+            if (current.status() == OrderStatus.CANCELLED) {
+                jdbc.update("UPDATE shipment_create_intents SET status='FAILED',shipment_id=?,response_snapshot=?,"
+                                + "last_error='ORDER_CANCELLED',next_reconcile_at=NULL,updated_at=NOW(6) "
+                                + "WHERE order_id=? AND (status='PENDING_RECONCILIATION' "
+                                + "OR (status='FAILED' AND last_error='ORDER_CANCELLED'))",
+                        UuidBinary.encode(shipmentId), data.toString(), UuidBinary.encode(id));
+                return true;
             }
             if (current.status() != OrderStatus.PROCESSING) throw error("ORDER_STATE_INVALID", HttpStatus.CONFLICT, "Order status changed");
             Instant now = Instant.now();
@@ -166,7 +174,11 @@ public class FulfillmentService {
                     UuidBinary.encode(shipmentId), data.path("status").asText(), carrier, tracking, UuidBinary.encode(id));
             jdbc.update("UPDATE shipment_create_intents SET status='COMPLETED',shipment_id=?,response_snapshot=?,updated_at=NOW(6) WHERE order_id=?",
                     UuidBinary.encode(shipmentId), data.toString(), UuidBinary.encode(id));
-        });
+            return false;
+        }));
+        if (cancelledDuringReconcile) {
+            throw error("ORDER_STATE_INVALID", HttpStatus.CONFLICT, "Order was cancelled before shipment completed");
+        }
         Long originalVersion = jdbc.queryForObject("SELECT order_version FROM shipment_create_intents WHERE order_id=?",
                 Long.class, UuidBinary.encode(id));
         return new ShipResult(200, Map.of("order_id", id.toString(), "status", "SHIPPED",

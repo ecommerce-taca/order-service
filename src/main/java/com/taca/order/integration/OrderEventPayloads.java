@@ -4,6 +4,7 @@ import com.taca.order.domain.OrderSnapshot;
 import java.time.Instant;
 import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.UUID;
 import tools.jackson.databind.ObjectMapper;
 
 public final class OrderEventPayloads {
@@ -20,7 +21,15 @@ public final class OrderEventPayloads {
     }
 
     public static String cancelled(ObjectMapper json, OrderSnapshot order, String reason, Instant at) {
+        return cancelled(json, order, reason, at, null);
+    }
+
+    public static String cancelled(ObjectMapper json, OrderSnapshot order, String reason, Instant at, UUID shipmentId) {
         Map<String, Object> payload = base(order);
+        payload.put("shop_id", order.shopId().toString());
+        if (shipmentId != null) {
+            payload.put("shipment_id", shipmentId.toString());
+        }
         payload.put("reason", reason);
         payload.put("cancelled_at", at.toString());
         return json.writeValueAsString(payload);

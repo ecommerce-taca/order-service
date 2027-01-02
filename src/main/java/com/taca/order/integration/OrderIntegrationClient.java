@@ -37,8 +37,18 @@ public class OrderIntegrationClient {
     }
 
     public JsonNode refund(UUID paymentId, long amount, String reason, String key) {
+        return refund(paymentId, null, amount, reason, key);
+    }
+
+    public JsonNode refund(UUID paymentId, UUID orderId, long amount, String reason, String key) {
+        var payload = new java.util.LinkedHashMap<String, Object>();
+        if (orderId != null) {
+            payload.put("order_id", orderId.toString());
+        }
+        payload.put("amount", amount);
+        payload.put("reason", reason);
         return post(paymentUrl + "/api/v1/payments/" + paymentId + "/refunds", paymentToken, key,
-                json.writeValueAsString(java.util.Map.of("amount", amount, "reason", reason)));
+                json.writeValueAsString(payload));
     }
 
     public JsonNode refundStatus(UUID refundId) {
@@ -82,7 +92,8 @@ public class OrderIntegrationClient {
                     .header("X-Internal-Service-Token", token)
                     .header("X-Request-ID", UUID.randomUUID().toString()).GET().build();
             HttpResponse<String> response = http.send(request, HttpResponse.BodyHandlers.ofString());
-            if (response.statusCode() != 200) throw new IllegalStateException("Dependency lookup HTTP " + response.statusCode());
+            if (response.statusCode() != 200)
+                throw new DependencyHttpException(response.statusCode(), "Dependency lookup HTTP " + response.statusCode());
             return json.readTree(response.body()).path("data");
         } catch (InterruptedException ex) {
             Thread.currentThread().interrupt();
@@ -104,13 +115,31 @@ public class OrderIntegrationClient {
                     .POST(HttpRequest.BodyPublishers.ofString(body)).build();
             HttpResponse<String> response = http.send(request, HttpResponse.BodyHandlers.ofString());
             if (response.statusCode() < 200 || response.statusCode() >= 300)
-                throw new IllegalStateException("Dependency returned HTTP " + response.statusCode());
+                throw new DependencyHttpException(response.statusCode(), "Dependency returned HTTP " + response.statusCode());
             return json.readTree(response.body()).path("data");
         } catch (InterruptedException ex) {
             Thread.currentThread().interrupt();
             throw new IllegalStateException("Dependency call interrupted", ex);
         } catch (java.io.IOException ex) {
             throw new IllegalStateException("Dependency unavailable", ex);
+        }
+    }
+
+    public static final class DependencyHttpException extends IllegalStateException {
+        private final int statusCode;
+
+        public DependencyHttpException(int statusCode, String message) {
+            super(message);
+            this.statusCode = statusCode;
+        }
+
+        public int statusCode() {
+            return statusCode;
+        }
+
+        public boolean isPermanentClientError() {
+            return statusCode >= 400 && statusCode < 500
+                    && statusCode != 408 && statusCode != 425 && statusCode != 429;
         }
     }
 }
