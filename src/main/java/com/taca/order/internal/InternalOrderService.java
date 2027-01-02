@@ -219,6 +219,17 @@ public class InternalOrderService {
                                     "payment_id", UuidBinary.decode(rs.getBytes("payment_id")).toString(),
                                     "payment_url", rs.getString("payment_url")));
                     }, UuidBinary.encode(groupId));
+            if (data.containsKey("payment_next_action")) {
+                Long total = jdbc.queryForObject("SELECT SUM(grand_total) FROM orders WHERE checkout_group_id=?",
+                        Long.class, UuidBinary.encode(groupId));
+                if (total != null && total > 0) {
+                    @SuppressWarnings("unchecked")
+                    var action = (Map<String, Object>) data.get("payment_next_action");
+                    var updated = new LinkedHashMap<>(action);
+                    updated.put("amount", total);
+                    data.put("payment_next_action", updated);
+                }
+            }
         }
         return Map.of("data", data, "meta", Map.of("request_id", requestId()));
     }
