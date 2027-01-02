@@ -283,17 +283,17 @@ public class Phase3Worker {
         for (UUID orderId : jdbc.query("SELECT id FROM orders WHERE status='PENDING_PAYMENT' AND payment_status='PENDING' AND reservation_expires_at<=NOW(6) LIMIT 50",
                 (rs, n) -> UuidBinary.decode(rs.getBytes(1)))) {
             var order = orders.findById(orderId).orElseThrow();
+            if (order.status() != OrderStatus.PENDING_PAYMENT
+                    || order.paymentStatus() != com.taca.order.domain.PaymentStatus.PENDING) continue;
             try {
                 var paymentIds = jdbc.query("SELECT payment_id FROM orders WHERE id=? AND payment_id IS NOT NULL",
                         (rs, n) -> UuidBinary.decode(rs.getBytes(1)), UuidBinary.encode(orderId));
                 if (!paymentIds.isEmpty()) {
-                    JsonNode payment = client.paymentStatus(paymentIds.getFirst());
+                    UUID paymentId = paymentIds.getFirst();
+                    JsonNode payment = client.paymentStatus(paymentId);
                     String status = payment.path("status").asText();
                     if ("SUCCESS".equals(status)) {
-                        tx.executeWithoutResult(s -> {
-                            jdbc.update("UPDATE orders SET payment_status='SUCCESS' WHERE id=?", UuidBinary.encode(orderId));
-                            jdbc.update("INSERT IGNORE INTO inventory_commit_intents (order_id,reservation_id,idempotency_key,status,reservation_expires_at,created_at,updated_at) SELECT id,reservation_id,CONCAT('commit-',LOWER(HEX(id))),'PENDING',reservation_expires_at,NOW(6),NOW(6) FROM orders WHERE id=? AND reservation_id IS NOT NULL AND reservation_expires_at IS NOT NULL", UuidBinary.encode(orderId));
-                        });
+                        reconcileSucceededPaymentGroup(order.checkoutGroupId(), paymentId, payment);
                         continue;
                     }
                     if (!"FAILED".equals(status) && !"EXPIRED".equals(status)) continue;
@@ -307,6 +307,72 @@ public class Phase3Worker {
                 // Payment remains pending until a later successful reconciliation pass.
             }
         }
+    }
+
+    private void reconcileSucceededPaymentGroup(UUID groupId, UUID paymentId, JsonNode payment) {
+        String responsePaymentId = payment.path("payment_id").asText();
+        String responseGroupId = payment.path("checkout_group_id").asText();
+        if (!paymentId.toString().equals(responsePaymentId)
+                || !groupId.toString().equals(responseGroupId)
+                || !payment.hasNonNull("captured_amount")
+                || !payment.path("captured_amount").canConvertToLong()) {
+            throw new IllegalStateException("Authoritative payment status incomplete or mismatched");
+        }
+        long captured = payment.path("captured_amount").asLong(-1);
+        Instant paidAt = payment.hasNonNull("paid_at") && !payment.path("paid_at").asText().isBlank()
+                ? Instant.parse(payment.path("paid_at").asText())
+                : Instant.now();
+        tx.executeWithoutResult(s -> {
+            // Lock order invariant: orders (ORDER BY id) -> downstream intent/outbox rows.
+            var groupOrderIds = jdbc.query("SELECT id FROM orders WHERE checkout_group_id=? ORDER BY id FOR UPDATE",
+                    (rs, n) -> UuidBinary.decode(rs.getBytes(1)), UuidBinary.encode(groupId));
+            if (groupOrderIds.isEmpty()) throw new IllegalStateException("Unknown checkout group");
+            Long expected = jdbc.queryForObject("SELECT SUM(grand_total) FROM orders WHERE checkout_group_id=?",
+                    Long.class, UuidBinary.encode(groupId));
+            if (expected == null || captured != expected) {
+                throw new IllegalStateException("Payment captured amount mismatch");
+            }
+            if (payment.path("orders").isArray() && !payment.path("orders").isEmpty()) {
+                var actualOrders = new java.util.HashSet<UUID>();
+                payment.path("orders").forEach(node -> {
+                    if (!node.hasNonNull("order_id"))
+                        throw new IllegalStateException("Payment order_id missing");
+                    actualOrders.add(UUID.fromString(node.path("order_id").asText()));
+                });
+                if (!new java.util.HashSet<>(groupOrderIds).equals(actualOrders)) {
+                    throw new IllegalStateException("Payment order IDs mismatch");
+                }
+            }
+            Long mismatched = jdbc.queryForObject(
+                    "SELECT COUNT(*) FROM orders WHERE checkout_group_id=? AND (payment_id IS NULL OR payment_id<>?)",
+                    Long.class, UuidBinary.encode(groupId), UuidBinary.encode(paymentId));
+            if (mismatched == null || mismatched != 0) {
+                throw new IllegalStateException("Conflicting or missing payment id in checkout group");
+            }
+            var groupOrders = groupOrderIds.stream().map(id -> orders.findById(id).orElseThrow()).toList();
+            if (groupOrders.stream().anyMatch(o -> o.paymentStatus() == com.taca.order.domain.PaymentStatus.REFUNDED)) {
+                return;
+            }
+            boolean anyCancelled = groupOrders.stream().anyMatch(o -> o.status() == OrderStatus.CANCELLED);
+            for (var groupOrder : groupOrders) {
+                int updated = jdbc.update("UPDATE orders SET payment_status='SUCCESS',updated_at=NOW(6) "
+                                + "WHERE id=? AND payment_id=? AND payment_status NOT IN ('SUCCESS','REFUNDED')",
+                        UuidBinary.encode(groupOrder.id()), UuidBinary.encode(paymentId));
+                if (!anyCancelled && groupOrder.status() != OrderStatus.CANCELLED && updated == 1) {
+                    PaymentEventConsumer.appendOrderPaid(orders, json, groupOrder.id(), paymentId,
+                            groupOrder.amounts().grandTotal(), paidAt);
+                }
+                if (!anyCancelled && groupOrder.status() == OrderStatus.PENDING_PAYMENT) {
+                    jdbc.update("INSERT IGNORE INTO inventory_commit_intents (order_id,reservation_id,idempotency_key,status,reservation_expires_at,created_at,updated_at) "
+                                    + "SELECT id,reservation_id,CONCAT('commit-',LOWER(HEX(id))),'PENDING',reservation_expires_at,NOW(6),NOW(6) "
+                                    + "FROM orders WHERE id=? AND reservation_id IS NOT NULL AND reservation_expires_at IS NOT NULL",
+                            UuidBinary.encode(groupOrder.id()));
+                }
+            }
+            if (anyCancelled) {
+                compensation.cancelGroup(groupId, "STOCK_FAILURE", paymentId);
+            }
+        });
     }
 
     private void retry(String table, String idColumn, UUID id) {

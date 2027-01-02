@@ -79,7 +79,8 @@ public class PaymentEventConsumer {
         }
         if (groupIds.size() != 1) throw new IllegalStateException("Unknown payment id; retry after create reconciliation");
         group = groupIds.getFirst();
-        var orderIds = jdbc.query("SELECT id FROM orders WHERE checkout_group_id=? ORDER BY id",
+        // Lock order invariant: orders (ORDER BY id) -> downstream intent/outbox rows.
+        var orderIds = jdbc.query("SELECT id FROM orders WHERE checkout_group_id=? ORDER BY id FOR UPDATE",
                 (rs, n) -> UuidBinary.decode(rs.getBytes(1)), UuidBinary.encode(group));
         boolean cod = !orderIds.isEmpty() && "COD".equals(orders.findById(orderIds.getFirst()).orElseThrow().paymentMethod());
         if ("payment.cod_order_captured".equals(type) || "payment.cod_order_failed".equals(type)) {
@@ -96,9 +97,12 @@ public class PaymentEventConsumer {
                 if (!(order.status() == OrderStatus.DELIVERED || carrierDelivered)
                         || captured != order.amounts().grandTotal())
                     throw new IllegalStateException("COD capture status or amount mismatch");
-                jdbc.update("UPDATE orders SET payment_status='SUCCESS',updated_at=NOW(6) WHERE id=? AND payment_id=?",
+                if (order.paymentStatus() == PaymentStatus.SUCCESS || order.paymentStatus() == PaymentStatus.REFUNDED)
+                    return;
+                int updated = jdbc.update("UPDATE orders SET payment_status='SUCCESS',updated_at=NOW(6) "
+                                + "WHERE id=? AND payment_id=? AND payment_status NOT IN ('SUCCESS','REFUNDED')",
                         UuidBinary.encode(orderId), UuidBinary.encode(paymentId));
-                emitPaid(orderId, paymentId, captured, event);
+                if (updated == 1) emitPaid(orderId, paymentId, captured, event);
             } else {
                 if (event.path("failureCode").asText().isBlank()) throw new IllegalStateException("COD failure code missing");
                 if (order.paymentStatus() == PaymentStatus.SUCCESS) return;
@@ -119,9 +123,11 @@ public class PaymentEventConsumer {
             boolean cancelled = orderIds.stream().anyMatch(orderId -> orders.findById(orderId).orElseThrow().status() == OrderStatus.CANCELLED);
             for (UUID orderId : orderIds) {
                 var order = orders.findById(orderId).orElseThrow();
-                jdbc.update("UPDATE orders SET payment_status='SUCCESS',updated_at=NOW(6) WHERE id=? AND payment_id=?",
+                int updated = jdbc.update("UPDATE orders SET payment_status='SUCCESS',updated_at=NOW(6) "
+                                + "WHERE id=? AND payment_id=? AND payment_status NOT IN ('SUCCESS','REFUNDED')",
                         UuidBinary.encode(orderId), UuidBinary.encode(paymentId));
-                if (!cancelled) emitPaid(orderId, paymentId, order.amounts().grandTotal(), event);
+                if (!cancelled && order.status() != OrderStatus.CANCELLED && updated == 1)
+                    emitPaid(orderId, paymentId, order.amounts().grandTotal(), event);
                 if (!cancelled && order.status() == OrderStatus.PENDING_PAYMENT) {
                     jdbc.update("INSERT IGNORE INTO inventory_commit_intents (order_id,reservation_id,idempotency_key,status,reservation_expires_at,created_at,updated_at) SELECT id,reservation_id,CONCAT('commit-',LOWER(HEX(id))),'PENDING',reservation_expires_at,NOW(6),NOW(6) FROM orders WHERE id=? AND reservation_id IS NOT NULL AND reservation_expires_at IS NOT NULL",
                             UuidBinary.encode(orderId));
@@ -155,8 +161,13 @@ public class PaymentEventConsumer {
     }
 
     private void emitPaid(UUID orderId, UUID paymentId, long amount, JsonNode paymentEvent) {
+        appendOrderPaid(orders, json, orderId, paymentId, amount,
+                Instant.parse(paymentEvent.path("occurredAt").asText()));
+    }
+
+    static void appendOrderPaid(OrderRepository orders, ObjectMapper json, UUID orderId, UUID paymentId,
+                                long amount, Instant occurredAt) {
         var order = orders.findById(orderId).orElseThrow();
-        Instant occurredAt = Instant.parse(paymentEvent.path("occurredAt").asText());
         Map<String, Object> buyer = new java.util.LinkedHashMap<>();
         buyer.put("user_id", order.buyerUserId().toString());
         buyer.put("email", order.buyerEmail());
