@@ -15,6 +15,8 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.slf4j.MDC;
 import org.springframework.http.HttpStatus;
 import org.springframework.jdbc.core.JdbcTemplate;
@@ -26,6 +28,7 @@ import tools.jackson.databind.ObjectMapper;
 
 @Service
 public class FulfillmentService {
+    private static final Logger log = LoggerFactory.getLogger(FulfillmentService.class);
     private final OrderRepository orders;
     private final JdbcTemplate jdbc;
     private final ShippingClient shipping;
@@ -70,8 +73,8 @@ public class FulfillmentService {
         if (carrier == null || carrier.isBlank() || key == null || key.isBlank() || key.length() > 128)
             throw error("ORDER_INVALID_INPUT", HttpStatus.BAD_REQUEST, "Carrier hoặc Idempotency-Key không hợp lệ");
         OrderSnapshot order = owned(id, shops);
-        var existing = jdbc.query("SELECT idempotency_key,carrier,order_version,request_snapshot,status FROM shipment_create_intents WHERE order_id=?",
-                (rs, n) -> new Intent(rs.getString(1), rs.getString(2), rs.getLong(3), rs.getString(4), rs.getString(5)),
+        var existing = jdbc.query("SELECT idempotency_key,carrier,order_version,request_snapshot,status,last_error FROM shipment_create_intents WHERE order_id=?",
+                (rs, n) -> new Intent(rs.getString(1), rs.getString(2), rs.getLong(3), rs.getString(4), rs.getString(5), rs.getString(6)),
                 UuidBinary.encode(id));
         if (!existing.isEmpty()) {
             Intent intent = existing.getFirst();
@@ -79,6 +82,13 @@ public class FulfillmentService {
                 throw error("ORDER_IDEMPOTENCY_CONFLICT", HttpStatus.CONFLICT, "Shipment request đã khác");
             if (order.status() == OrderStatus.SHIPPED || order.status() == OrderStatus.DELIVERED)
                 return completed(id, intent.version());
+            if ("FAILED".equals(intent.status())) {
+                String code = extractErrorCode(intent.lastError());
+                throw error(code, HttpStatus.BAD_REQUEST,
+                        intent.lastError() == null || intent.lastError().isBlank()
+                                ? "Shipment creation failed permanently"
+                                : intent.lastError());
+            }
             if (order.status() != OrderStatus.PROCESSING) throw error("ORDER_STATE_INVALID", HttpStatus.CONFLICT, "Order status changed");
             try { return reconcile(id, key, intent.body()); }
             catch (OrderRequestException ex) {
@@ -168,9 +178,31 @@ public class FulfillmentService {
                 "version", orders.findById(id).orElseThrow().version()));
     }
     private void discardUnavailableCarrier(UUID id, String key, OrderRequestException ex) {
-        if ("SHIPMENT_CARRIER_UNAVAILABLE_FOR_ORDER".equals(ex.code()))
+        if ("SHIPMENT_PARCEL_DATA_MISSING".equals(ex.code())) {
+            String reason = ex.getMessage() == null || ex.getMessage().isBlank()
+                    ? ex.code()
+                    : ex.code() + ": " + ex.getMessage();
+            if (reason.length() > 1024) reason = reason.substring(0, 1024);
+            int updated = jdbc.update(
+                    "UPDATE shipment_create_intents SET status='FAILED',last_error=?,next_reconcile_at=NULL,updated_at=NOW(6) "
+                            + "WHERE order_id=? AND idempotency_key=? AND status='PENDING_RECONCILIATION'",
+                    reason, UuidBinary.encode(id), key);
+            if (updated == 0) {
+                log.warn("Shipment intent terminal failure transition matched 0 rows: order_id={}, key={}, code={}",
+                        id, key, ex.code());
+            }
+            return;
+        }
+        if ("SHIPMENT_CARRIER_UNAVAILABLE_FOR_ORDER".equals(ex.code())) {
             jdbc.update("DELETE FROM shipment_create_intents WHERE order_id=? AND idempotency_key=? AND status='PENDING_RECONCILIATION'",
                     UuidBinary.encode(id), key);
+        }
+    }
+    private static String extractErrorCode(String lastError) {
+        if (lastError == null || lastError.isBlank()) return "SHIPMENT_CREATE_FAILED";
+        int colon = lastError.indexOf(':');
+        String candidate = (colon > 0 ? lastError.substring(0, colon) : lastError).trim();
+        return candidate.matches("[A-Z0-9_]{3,64}") ? candidate : "SHIPMENT_CREATE_FAILED";
     }
     private ShipResult completed(UUID id, long originalVersion) {
         var row = jdbc.queryForMap("SELECT shipment_id,carrier,tracking_code FROM orders WHERE id=?", UuidBinary.encode(id));
@@ -215,5 +247,5 @@ public class FulfillmentService {
         return new OrderRequestException(code, status, message);
     }
     public record ShipResult(int httpStatus, Map<String, Object> data) { }
-    private record Intent(String key, String carrier, long version, String body, String status) { }
+    private record Intent(String key, String carrier, long version, String body, String status, String lastError) { }
 }
