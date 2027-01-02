@@ -85,7 +85,7 @@ class ShipmentEventConsumerIT {
         UUID orderId = order.id();
         UUID shipmentId = UuidV7.generate();
         String shp = ShipmentIdCodec.format(shipmentId);
-        Instant firstDeliveredAt = Instant.parse("2026-12-20T10:00:00Z");
+        Instant firstDeliveredAt = Instant.now().truncatedTo(java.time.temporal.ChronoUnit.SECONDS);
 
         assertEquals("ORDER_NOT_FOUND", assertThrows(OrderRequestException.class,
                 () -> confirmations.confirmByBuyer(orderId, UUID.randomUUID())).code());
@@ -134,7 +134,7 @@ class ShipmentEventConsumerIT {
         assertEquals(0, countOutbox(orderId, "order.delivered"));
         assertEquals(0, orders.findHistory(orderId).stream()
                 .filter(h -> h.type() == OrderHistory.Type.DELIVERY_FAILED).count());
-        assertFalse(confirmations.confirmAfterDeadline(orderId, firstDeliveredAt.plusSeconds(7 * 86400 - 1)));
+        assertFalse(confirmations.confirmAfterDeadline(orderId, firstDeliveredAt.minusSeconds(1)));
         confirmations.confirmByBuyer(orderId, order.buyerUserId());
         confirmations.confirmByBuyer(orderId, order.buyerUserId());
         assertEquals(OrderStatus.DELIVERED, orders.findById(orderId).orElseThrow().status());
@@ -286,7 +286,8 @@ class ShipmentEventConsumerIT {
         assertEquals("COMPLETED", intentStatus(orderId));
         assertEquals(1, countOutbox(orderId, "order.shipped"));
         assertEquals(0, countOutbox(orderId, "order.delivered"));
-        assertTrue(confirmations.confirmAfterDeadline(orderId, at.plusSeconds(7 * 86400)));
+        assertFalse(confirmations.confirmAfterDeadline(orderId, at.minusSeconds(1)));
+        assertTrue(confirmations.confirmAfterDeadline(orderId, at));
         assertFalse(confirmations.confirmAfterDeadline(orderId, at.plusSeconds(7 * 86400)));
         assertEquals(OrderStatus.DELIVERED, orders.findById(orderId).orElseThrow().status());
         assertEquals(1, countOutbox(orderId, "order.delivered"));
