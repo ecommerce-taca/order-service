@@ -86,6 +86,7 @@ public class OrderReadService {
         payment.put("method", row.get("payment_method")); payment.put("status", row.get("payment_status"));
         payment.put("payment_id", row.get("payment_id")); data.put("payment", payment);
         Map<String, Object> shipment = new LinkedHashMap<>();
+        shipment.put("shipment_id", row.get("shipment_id"));
         shipment.put("status", row.get("shipment_status") == null ? "NOT_CREATED" : row.get("shipment_status"));
         shipment.put("carrier", row.get("carrier")); shipment.put("tracking_code", row.get("tracking_code"));
         shipment.put("delivered_at", row.get("shipment_delivered_at"));
@@ -94,6 +95,8 @@ public class OrderReadService {
         Map<String, Object> amounts = new LinkedHashMap<>();
         for (String key : List.of("subtotal", "shop_discount", "platform_discount", "shipping_fee", "freeship_discount",
                 "discount", "tax", "grand_total")) amounts.put(key, row.get(key));
+        if (row.get("shipping_fee") instanceof Number gross && row.get("freeship_discount") instanceof Number free)
+            amounts.put("net_shipping_fee", gross.longValue() - free.longValue());
         amounts.put("currency", "VND"); data.put("amounts", amounts);
         data.put("created_at", row.get("created_at"));
         return Map.of("data", data, "meta", Map.of("request_id", requestId()));
@@ -122,8 +125,15 @@ public class OrderReadService {
     private Map<String, Object> summary(Map<String, Object> row, boolean seller) {
         Map<String, Object> m = new LinkedHashMap<>();
         m.put("order_id", row.get("id")); m.put("order_number", row.get("order_number"));
+        if (row.get("checkout_group_id") != null) m.put("checkout_group_id", row.get("checkout_group_id"));
         m.put("status", row.get("status")); m.put("payment", Map.of("method", row.get("payment_method"), "status", row.get("payment_status")));
         if (seller) m.put("buyer_name_masked", address(row, true).get("recipient_name_masked"));
+        if (row.get("subtotal") != null) m.put("subtotal", row.get("subtotal"));
+        if (row.get("shipping_fee") != null) m.put("shipping_fee", row.get("shipping_fee"));
+        if (row.get("freeship_discount") != null) m.put("freeship_discount", row.get("freeship_discount"));
+        if (row.get("shipping_fee") instanceof Number gross && row.get("freeship_discount") instanceof Number free)
+            m.put("net_shipping_fee", gross.longValue() - free.longValue());
+        if (row.get("discount") != null) m.put("discount", row.get("discount"));
         m.put("grand_total", row.get("grand_total")); m.put("currency", "VND"); m.put("placed_at", row.get("placed_at"));
         return m;
     }

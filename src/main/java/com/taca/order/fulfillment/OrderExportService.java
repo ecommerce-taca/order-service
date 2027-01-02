@@ -28,7 +28,8 @@ import tools.jackson.databind.ObjectMapper;
 @Service
 public class OrderExportService {
     private static final List<String> COLUMNS = List.of("order_number", "status", "payment_method", "payment_status",
-            "buyer_name_masked", "subtotal", "discount", "shipping_fee", "tax", "grand_total", "placed_at");
+            "buyer_name_masked", "subtotal", "shop_discount", "platform_discount", "discount",
+            "shipping_fee", "freeship_discount", "net_shipping_fee", "tax", "grand_total", "absorbed_amount", "placed_at");
     private final JdbcTemplate jdbc;
     private final ObjectMapper json;
     private final String endpoint, access, secret, bucket;
@@ -63,12 +64,20 @@ public class OrderExportService {
         if (count > maxRows) throw new OrderRequestException("ORDER_EXPORT_TOO_LARGE", HttpStatus.BAD_REQUEST,
                 "Export vượt quá " + maxRows + " đơn; hãy lọc khoảng thời gian hẹp hơn");
         List<List<String>> rows = jdbc.query("SELECT order_number,status,payment_method,payment_status,address_snapshot,"
-                        + "subtotal,discount,shipping_fee,tax,grand_total,placed_at FROM orders WHERE " + where
-                        + " ORDER BY placed_at DESC,id DESC LIMIT " + (maxRows + 1), (rs, n) -> List.of(
-                                rs.getString(1), rs.getString(2), rs.getString(3), rs.getString(4),
-                                maskedName(rs.getString(5)), Long.toString(rs.getLong(6)), Long.toString(rs.getLong(7)),
-                                Long.toString(rs.getLong(8)), Long.toString(rs.getLong(9)),
-                                Long.toString(rs.getLong(10)), rs.getTimestamp(11).toInstant().toString()), args.toArray());
+                        + "subtotal,shop_discount,platform_discount,discount,shipping_fee,freeship_discount,tax,grand_total,absorbed_amount,placed_at "
+                        + "FROM orders WHERE " + where
+                        + " ORDER BY placed_at DESC,id DESC LIMIT " + (maxRows + 1), (rs, n) -> {
+                            long shippingFee = rs.getLong(10);
+                            long freeshipDiscount = rs.getLong(11);
+                            return List.of(
+                                    rs.getString(1), rs.getString(2), rs.getString(3), rs.getString(4),
+                                    maskedName(rs.getString(5)),
+                                    Long.toString(rs.getLong(6)), Long.toString(rs.getLong(7)), Long.toString(rs.getLong(8)),
+                                    Long.toString(rs.getLong(9)), Long.toString(shippingFee), Long.toString(freeshipDiscount),
+                                    Long.toString(shippingFee - freeshipDiscount), Long.toString(rs.getLong(12)),
+                                    Long.toString(rs.getLong(13)), Long.toString(rs.getLong(14)),
+                                    rs.getTimestamp(15).toInstant().toString());
+                        }, args.toArray());
         if (rows.size() > maxRows) throw new OrderRequestException("ORDER_EXPORT_TOO_LARGE", HttpStatus.BAD_REQUEST,
                 "Export vượt quá " + maxRows + " đơn; hãy lọc khoảng thời gian hẹp hơn");
         byte[] bytes = output.equals("csv") ? csv(rows) : xlsx(rows);
