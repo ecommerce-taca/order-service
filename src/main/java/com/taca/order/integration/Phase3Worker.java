@@ -195,8 +195,14 @@ public class Phase3Worker {
                 (rs, n) -> Map.entry(UuidBinary.decode(rs.getBytes(1)), rs.getString(2)),
                 UuidBinary.encode(orderId)).stream().findFirst();
         if (intent.isEmpty()) return;
+        String reason = jdbc.query(
+                "SELECT cancellation_reason FROM orders WHERE id=?",
+                (rs, n) -> rs.getString(1), UuidBinary.encode(orderId)).stream()
+                .filter(r -> r != null && !r.isBlank())
+                .findFirst()
+                .orElse("ORDER_CANCELLED");
         try {
-            JsonNode result = client.release(intent.get().getKey(), intent.get().getValue());
+            JsonNode result = client.release(intent.get().getKey(), intent.get().getValue(), reason);
             if (!"RELEASED".equals(result.path("status").asText())) throw new IllegalStateException("Inventory release result mismatch");
             jdbc.update("UPDATE inventory_release_intents SET status='RELEASED',updated_at=NOW(6) WHERE order_id=? AND status='PENDING'",
                     UuidBinary.encode(orderId));
@@ -378,7 +384,7 @@ public class Phase3Worker {
                 }
             }
             if (anyCancelled) {
-                compensation.cancelGroup(groupId, "STOCK_FAILURE", paymentId);
+                compensation.cancelGroup(groupId, "LATE_PAYMENT_AFTER_CANCEL", paymentId);
             }
         });
     }

@@ -76,8 +76,13 @@ public class OrderIntegrationClient {
     }
 
     public JsonNode release(UUID reservationId, String key) {
+        return release(reservationId, key, "ORDER_CANCELLED");
+    }
+
+    public JsonNode release(UUID reservationId, String key, String reason) {
+        String effectiveReason = (reason == null || reason.isBlank()) ? "ORDER_CANCELLED" : reason.trim();
         return post(inventoryUrl + "/internal/inventory/reservations/" + reservationId + "/release",
-                inventoryToken, key, json.writeValueAsString(java.util.Map.of("reason", "PAYMENT_FAILED")));
+                inventoryToken, key, json.writeValueAsString(java.util.Map.of("reason", effectiveReason)));
     }
 
     public JsonNode getReservation(UUID reservationId) {

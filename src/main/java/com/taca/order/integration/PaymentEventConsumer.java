@@ -85,11 +85,13 @@ public class PaymentEventConsumer {
         boolean cod = !orderIds.isEmpty() && "COD".equals(orders.findById(orderIds.getFirst()).orElseThrow().paymentMethod());
         if ("payment.cod_order_captured".equals(type) || "payment.cod_order_failed".equals(type)) {
             if (!cod) throw new IllegalStateException("COD order result for non-COD payment");
-            UUID orderId = UUID.fromString(event.path("orderId").path("value").asText());
+            JsonNode orderNode = event.path("orderId");
+            UUID orderId = UUID.fromString(orderNode.isObject() ? orderNode.path("value").asText() : orderNode.asText());
             if (!orderIds.contains(orderId)) throw new IllegalStateException("COD order does not belong to payment");
             var order = orders.findById(orderId).orElseThrow();
             if ("payment.cod_order_captured".equals(type)) {
-                long captured = event.path("capturedAmount").path("amount").asLong(-1);
+                JsonNode codAmountNode = event.path("capturedAmount");
+                long captured = codAmountNode.isObject() ? codAmountNode.path("amount").asLong(-1) : codAmountNode.asLong(-1);
                 boolean carrierDelivered = order.status() == OrderStatus.SHIPPED && Integer.valueOf(1).equals(
                         jdbc.queryForObject("SELECT COUNT(*) FROM orders WHERE id=? AND shipment_status='DELIVERED' "
                                         + "AND shipment_delivered_at IS NOT NULL",
@@ -133,7 +135,7 @@ public class PaymentEventConsumer {
                             UuidBinary.encode(orderId));
                 }
             }
-            if (cancelled) compensation.cancelGroup(group, "STOCK_FAILURE", paymentId);
+            if (cancelled) compensation.cancelGroup(group, "LATE_PAYMENT_AFTER_CANCEL", paymentId);
         } else if ("payment.failed".equals(type) || "payment.expired".equals(type)) {
             PaymentStatus status = "payment.failed".equals(type) ? PaymentStatus.FAILED : PaymentStatus.EXPIRED;
             for (UUID orderId : orderIds) {
